@@ -1,0 +1,14 @@
+name: Standalone checks
+on: [push, pull_request]
+jobs:
+  source-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install setuptools wheel
+      - run: python -m compileall -q hyper_rl
+      - run: python .agent/scripts/check_agents_catalog.py
+      - run: ./build.sh
