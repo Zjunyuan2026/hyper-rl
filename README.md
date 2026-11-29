@@ -252,44 +252,18 @@ See the [RM documentation](docs/reward_model.md) for shared-device transitions a
 
 ## 📋 Supported Capabilities
 
-Currently validated on **single-node Ascend 910B3**; see the [runtime image](docker/README.md) for environment requirements. ✅ Supported · ◐ Partially validated · 🧪 Components only · ○ Planned. Status applies only to listed combinations and does not establish long-term learning gains.
+Support depends on the model, task, and deployment topology.
 
-### Training and Tasks
+| Area | Capabilities |
+| :--- | :--- |
+| Training | GRPO, GSPO, PPO, and single-node asynchronous GRPO |
+| Tasks | Math, tool-using agents, Python code, and SWE-Smith |
+| Models | Qwen3 dense/MoE and Qwen3.5-family text recipes |
+| Runtime | vLLM sampling, streaming weight synchronization, and checkpoint recovery |
+| Optional | Reward Model scoring and OPD/MOPD |
 
-| Capability | Status | Scope |
-| :--- | :---: | :--- |
-| **Synchronous GRPO** | ✅ | Sampling, learning, publication, evaluation, and recovery; extensible advantage/loss implementations, without Ray |
-| **GSPO** | 🧪 | Qwen3 dense [complete recipe](examples/gsm8k/configs/qwen3_4b_gsm8k_gspo.yaml), sequence-normalized Actor, and metrics integrated; NPU ST pending |
-| **Colocated Reward Model** | 🧪 | Optional frozen vLLM RM client, post-generation scoring callback, and [Qwen3 Dense recipe](examples/gsm8k/configs/qwen3_4b_gsm8k_model_reward.yaml) integrated; real NPU acceptance pending |
-| **Single-turn and multi-turn tool tasks** | ✅ | Python environments, tools, and rewards share token-first trajectories; environment observations are excluded from loss |
-| **Single-turn Python code** | ✅ | Private stdio tests, remote SandboxFusion, and all-test binary rewards; dense and MoE four-device two-step/evaluation recipes validated. See the [code example](examples/code/README.md) |
-| **Programmatic agents** | ◐ | Codex / DeepSeek: actual call contexts, episode GRPO, DP padding, and failure attribution; custom programs require adaptation. See [Agentic RL](docs/agentic_rl.md) |
-| **Repository Code Agent** | ◐ | SWE-Smith isolated workspaces, independent grading, and per-call GRPO; 9B short-budget RL/recovery and long-budget inference validated. Long-trajectory learning and full scale remain unverified. See [usage](examples/swe_smith/README.md) |
-| **Sampling and deployment** | ✅ | Native-vLLM; Qwen3 dense supports colocated and disjoint deployment, MoE is colocated only. See [vLLM Rollout](docs/vllm_rollout.md) for DP/TP/EP combinations |
-| **Weight synchronization and runtime support** | ✅ | Streaming full-gather, IPC/HCCL, policy-publication checks, checkpoint recovery, and console / W&B metrics; see the [architecture contract](docs/architecture.md) |
-| **PPO / GAE / Critic** | ✅ | Dense Qwen3 internal runner validated for two-device Actor/Critic two-step updates and publication; segmented external-harness trajectories and MoE PPO unsupported |
-| **Single-node asynchronous GRPO** | ◐ | Two-step NPU flows passed for Qwen3 dense internal GSM8K and Codex Search/SWE-Smith; Search includes cross-version episodes. SWE's zero rewards do not validate learning benefits. See the [async contract](docs/architecture.md#rayless-asynchronous-grpo) |
-| **Multi-node asynchronous training** | ○ | Extend sampling, publication, and recovery across nodes |
-| **Multimodal training and interaction** | ○ | Visual RL, media/action alignment, and multimodal agents |
-
-With top-level `reward_model`, the Trainer creates an idle RM handle, starts or wakes the RM only after generation sleeps, and calls the `examples` async function selected by `reward_model.scorer`. Without it, environment rule functions continue scoring directly. Model scores are not automatically recorded as accuracy. Colocation supports only internal Qwen3 Dense; see the [migration and invocation contract](docs/reward_model.md). The example Qwen3-4B is a generative judge for scoring-flow validation, not a trained and calibrated preference reward model.
-
-GSPO defaults to `kl_coef=0`, creating neither Reference nor Critic. GRPO/PPO/GSPO create Reference only when `kl_coef > 0`. GSPO requires `loss_aggregation=seq-mean-token-mean`, averaging valid action tokens within each sequence, then averaging valid sequences. MoE and external program agents still support only GRPO.
-
-### Representative Models
-
-| Model | Status | Validation scope or target |
-| :--- | :---: | :--- |
-| **Qwen3 dense** | ✅ | Single-node GRPO; Native-vLLM TP1/TP2, with Trainer TP1, pure TP2, and FSDP-shard×TP2 |
-| **Qwen3-30B-A3B** | ✅ | Native vLLM, colocated GRPO; four-device TP2/EP2/EDP2 full-gather independently passed two-step updates; MoE+code full-gather passed two steps/evaluation. Hyper/MoE PPO is unsupported |
-| **Qwen3.5-9B / Qwen3.8-27B** | ◐ | Public text AutoModel, FSDP TP=CP=1, colocated native-vLLM GRPO, and streamed full-gather; 9B remote short-budget loop validated, 27B not revalidated after migration. No bit-exact claim; see [scope](docs/swe_smith.md) |
-| **Moonlight-16B-A3B-Instruct** | ◐ | Hyper passes two-step nonzero learning; Native publication passes, but sustained nonzero learning has not passed acceptance |
-| **Qwen2.5-VL-7B-Instruct** | ○ | Image-based math questions and multimodal agents |
-| **Full DeepSeek-V3 model** | ○ | Multi-node synchronous baseline and asynchronous comparison with a full checkpoint |
-
-See [vLLM Rollout](docs/vllm_rollout.md#qwen3-30b-a3b) for Qwen3-MoE configuration and synchronization boundaries,
-and the [MoE Usage and Validation Guide](docs/moe_code_agent.md) for configuration and validation entry points.
-See [planned directions](#planned-directions) and [current limitations](#current-limitations).
+MoE currently supports colocated GRPO. Multimodal and multi-node training remain planned.
+See the [examples](examples/) and [deployment guide](docs/vllm_rollout.md) for configurations and validation boundaries.
 
 ---
 

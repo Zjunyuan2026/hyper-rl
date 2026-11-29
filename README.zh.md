@@ -252,44 +252,18 @@ GSM8K 的规则评分与模型评分都在 [agent.py](examples/gsm8k/agent.py)�
 
 ## 📋 支持范围
 
-当前验证平台为**单节点 Ascend 910B3**，环境要求见[运行镜像](docker/README.zh.md)。✅ 已支持 · ◐ 部分验证 · 🧪 仅组件可用 · ○ 规划；状态仅适用于所列组合，不代表长期学习收益已验证。
+支持情况取决于模型、任务及部署拓扑。
 
-### 训练与任务
+| 类别 | 能力 |
+| :--- | :--- |
+| 训练 | GRPO、GSPO、PPO，以及单机异步 GRPO |
+| 任务 | 数学、工具调用 Agent、Python 代码和 SWE-Smith |
+| 模型 | Qwen3 Dense/MoE，以及 Qwen3.5 系列文本配方 |
+| 运行时 | vLLM 采样、流式权重同步和 checkpoint 恢复 |
+| 可选功能 | Reward Model 评分及 OPD/MOPD |
 
-| 能力 | 状态 | 范围 |
-| :--- | :---: | :--- |
-| **同步 GRPO** | ✅ | 采样、学习、发布、评估与恢复；advantage / loss 可扩展，无需 Ray |
-| **GSPO** | 🧪 | Qwen3 dense 的[完整配方](examples/gsm8k/configs/qwen3_4b_gsm8k_gspo.yaml)、序列归一化 Actor 和指标已接入；NPU ST 待运行 |
-| **共卡 Reward Model** | 🧪 | 可选冻结 vLLM RM 客户端、生成后评分回调和[Qwen3 Dense 配方](examples/gsm8k/configs/qwen3_4b_gsm8k_model_reward.yaml)已接入；真实 NPU 验收待运行 |
-| **单轮与多轮工具任务** | ✅ | Python 定义环境、工具与奖励，共用 token-first 轨迹；环境观察不参与 loss |
-| **单轮 Python code** | ✅ | 私有 stdio 测试、远程 SandboxFusion、全测二值奖励；dense 与 MoE 四卡两步/评估配方已验证，见 [code 示例](examples/code/README.zh.md) |
-| **程序化 Agent** | ◐ | Codex / DeepSeek：真实调用上下文、episode GRPO、DP 补齐和失败归因；自定义程序需适配，见 [Agentic RL](docs/agentic_rl.zh.md) |
-| **仓库型 Code Agent** | ◐ | SWE-Smith 隔离工作区、独立评分与逐调用 GRPO；9B 短预算 RL/恢复及长预算推理已验证，长轨迹学习和全量规模未验证，见[使用说明](examples/swe_smith/README.zh.md) |
-| **采样与部署** | ✅ | Native-vLLM；Qwen3 dense 支持共卡与分离部署，MoE 限共卡；DP/TP/EP 组合见 [vLLM Rollout](docs/vllm_rollout.zh.md) |
-| **权重同步与运行保障** | ✅ | 流式 full-gather、IPC/HCCL、策略发布校验、checkpoint 恢复及 console / W&B 指标；见[架构合同](docs/architecture.zh.md) |
-| **PPO / GAE / Critic** | ✅ | Dense Qwen3 内部 runner 已完成两卡 Actor/Critic 两步更新与发布；外部 harness 分段轨迹、MoE PPO 不支持 |
-| **单节点异步 GRPO** | ◐ | Qwen3 dense 的 internal GSM8K、Codex Search/SWE-Smith 两步 NPU 流程通过，Search 覆盖跨版本 episode；SWE 零奖励未验证学习收益，见[异步合同](docs/architecture.zh.md#rayless-asynchronous-grpo) |
-| **多节点异步训练** | ○ | 扩展多节点采样、发布和恢复 |
-| **多模态训练与交互** | ○ | 视觉 RL、媒体与动作对齐、多模态 Agent |
-
-配置顶层 `reward_model` 时，Trainer 创建空闲 RM 句柄；生成服务休眠后才启动或唤醒 RM，并调用 `reward_model.scorer` 指定的 `examples` 异步函数。未配置时继续由环境规则函数直接评分。模型分数不自动记为准确率；共卡模式仅支持内部 Qwen3 Dense，详见[迁移与调用合同](docs/reward_model.md)。示例 Qwen3-4B 是用于验证评分链路的生成式模型，并非已训练和校准的偏好奖励模型。
-
-GSPO 默认 `kl_coef=0`，不创建 Reference 或 Critic；GRPO/PPO/GSPO 仅在 `kl_coef > 0` 时创建 Reference。GSPO 需设置 `loss_aggregation=seq-mean-token-mean`，按有效动作 token 求序列均值，再按有效序列求均值。MoE 与外部程序 Agent 仍只支持 GRPO。
-
-### 代表模型
-
-| 模型 | 状态 | 验证范围或目标 |
-| :--- | :---: | :--- |
-| **Qwen3 dense** | ✅ | 单节点 GRPO；Native-vLLM TP1/TP2，Trainer 支持 TP1、pure TP2 与 FSDP-shard×TP2 |
-| **Qwen3-30B-A3B** | ✅ | Native vLLM、GRPO 共卡；四卡 TP2/EP2/EDP2 的 full-gather 均独立通过两步更新；MoE+code 的 full-gather 两步/评估通过，不支持 Hyper/MoE PPO |
-| **Qwen3.5-9B / Qwen3.8-27B** | ◐ | 公共 text AutoModel、FSDP TP=CP=1、共卡 native-vLLM GRPO 与流式 full-gather；9B 远端短预算闭环已验证，27B 本次迁移后未复验，不声明 bit-exact，见[边界](docs/swe_smith.zh.md) |
-| **Moonlight-16B-A3B-Instruct** | ◐ | Hyper 两步非零学习通过；Native 发布通过，连续非零学习验收未通过 |
-| **Qwen2.5-VL-7B-Instruct** | ○ | 图像数学问答与多模态 Agent |
-| **DeepSeek-V3 完整模型** | ○ | 完整 checkpoint 的多节点同步基线与异步训练对照 |
-
-Qwen3-MoE 的具体配置与同步边界见 [vLLM Rollout](docs/vllm_rollout.zh.md#qwen3-30b-a3b)，
-配置与验证入口见 [MoE 使用及验证指南](docs/moe_code_agent.zh.md)。
-后续方向见[规划方向](#规划方向)，使用限制见[当前边界](#当前边界)。
+MoE 当前仅支持共卡 GRPO；多模态和多机训练仍属于规划方向。
+具体配置及验证边界见[示例](examples/)和[部署指南](docs/vllm_rollout.md)。
 
 ---
 
