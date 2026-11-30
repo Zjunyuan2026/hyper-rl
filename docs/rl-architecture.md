@@ -1,9 +1,9 @@
-# HyperParallel-RL Architecture and Main-Project Boundaries
+# Hyper-RL Architecture and Main-Project Boundaries
 
 **English** | [简体中文](rl-architecture.zh.md)
 
 The main project owns models, parallelism, optimizers, and DCP; RL owns algorithms, trajectories, rewards, and training scheduling.
-This refactor retains the separate `hyper-parallel-rl` distribution and top-level `hyper_rl` import without changing main-project implementations.
+This refactor retains the separate `hyper_rl` distribution and top-level `hyper_rl` import without changing main-project implementations.
 
 `train_rl.main → trainer/build.py` is the assembly entry point.
 Synchronous, disjoint asynchronous, and colocated asynchronous loops reside in `trainer/`, each with explicit component dependencies rather than inheriting a generic role runtime.

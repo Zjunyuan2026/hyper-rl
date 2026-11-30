@@ -1,9 +1,9 @@
-# HyperParallel-RL 架构与主项目边界
+# Hyper-RL 架构与主项目边界
 
 [English](rl-architecture.md) | **简体中文**
 
 主项目负责模型、并行、优化器及 DCP；RL 负责算法、轨迹、奖励与训练调度。
-本次重构保留独立发行包 `hyper-parallel-rl` 和顶层导入 `hyper_rl`，不改变主项目实现。
+本次重构保留独立发行包 `hyper_rl` 和顶层导入 `hyper_rl`，不改变主项目实现。
 
 `train_rl.main → trainer/build.py` 是组装入口。
 同步、分离异步和共卡异步循环位于 `trainer/`，分别持有明确的组件依赖，不继承通用角色运行时。

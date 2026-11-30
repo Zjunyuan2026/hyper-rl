@@ -1,6 +1,6 @@
 # Colocated reward model contract
 
-A top-level `reward_model` section makes HyperParallel-RL score completed trajectories
+A top-level `reward_model` section makes Hyper-RL score completed trajectories
 through a frozen vLLM service. Without this section, the task environment keeps its
 rule-based reward. The task scorer owns reward semantics; the Trainer owns service
 lifecycle and batch handoff.
