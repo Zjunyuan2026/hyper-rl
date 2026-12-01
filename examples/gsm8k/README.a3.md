@@ -3,7 +3,7 @@
 From the repository root on an A3 host with 16 idle logical NPUs, run:
 
 ```bash
-bash examples/gsm8k/scripts/run_moe_a3.sh unified 2
+bash examples/gsm8k/run_moe_a3.sh unified 2
 ```
 
 The launcher uses `hyper-rl:consistency-v0.30.0-cann9.2.1-a3-with-wheels` and calls the existing `run_qwen3_moe_16npu.sh` unchanged. It loads the complete Qwen3-30B-A3B model (48 layers, 128 experts). Training uses TP2/FSDP8/EP8/SP=False; rollout uses TP2/DP8/EP16. Each question has eight responses. Training samples are limited to 6400 and evaluation to 500 by the existing recipe.
@@ -21,7 +21,7 @@ Override paths using `GSM8K_MODEL`, `GSM8K_DATA`, or `GSM8K_RESULTS`; override t
 Modes are `native` and `unified`; supported step counts are 2, 3 and 50. With no arguments, the launcher defaults to `unified 2`. Two/three-step runs skip final model saving; 50 steps saves the final model, following the existing script. Evaluation before training and at the end remains enabled. Additional command-line configuration overrides are passed through; the existing script owns path, step and final-save overrides.
 
 ```bash
-bash examples/gsm8k/scripts/run_moe_a3.sh unified 50
+bash examples/gsm8k/run_moe_a3.sh unified 50
 ```
 
 Logs, resources and exit status are saved under a new run subdirectory in the result path. Runtime installation errors appear in the terminal before the inner launcher creates its run directory.

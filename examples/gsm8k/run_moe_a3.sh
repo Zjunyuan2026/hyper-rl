@@ -10,7 +10,7 @@
 # limitations under the License.
 set -euo pipefail
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-repo=$(cd -- "$scripts/../../.." && pwd)
+repo=$(cd -- "$scripts/../.." && pwd)
 mode=${1:-unified}
 steps=${2:-2}
 if [[ ! $mode =~ ^(native|unified)$ || ! $steps =~ ^(2|3|50)$ ]]; then
