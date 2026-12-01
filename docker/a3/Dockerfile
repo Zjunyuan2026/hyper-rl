@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Consolidated from historical backup 97f73f8732d9d7e6a595bb8dfef9f717d83373e0.
-ARG BASE_IMAGE=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:consistency-v0.30.0-cann9.2.1-arm64@sha256:f139fa4776cf71fa1ebf00c47fa1f4c313deec48267c2102a1a42d968634fb08
+ARG BASE_IMAGE=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:consistency-v0.30.0-cann9.2.1-arm64
 
 # Build with DOCKER_BUILDKIT=1. The context contains the official A3 installer.
 # The installer is mounted during RUN and is not retained in the final image.

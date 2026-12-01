@@ -11,22 +11,23 @@ bash build.sh
 
 ## 基础镜像与 A3 适配
 
-Dockerfile 使用完整仓库地址和固定摘要的 A2 基础镜像：
+Dockerfile 默认使用以下完整仓库地址的 A2 基础镜像，本机没有时由 Docker 自动拉取：
 
 ```text
 swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:consistency-v0.30.0-cann9.2.1-arm64
-sha256:f139fa4776cf71fa1ebf00c47fa1f4c313deec48267c2102a1a42d968634fb08
 ```
 
 在其基础上安装 CANN 9.2.1 A3 算子包，并使用原有源码及补丁重编译 vLLM-Ascend。默认目标为 `ascend910_9382`，Python 为 CPython 3.12。私有仓库若要求认证，需先执行 `docker login swr.cn-east-3.myhuaweicloud.com`；构建脚本不能提供访问权限。
 
-可以提前导入对应基础镜像，再指定本地标签。覆盖后不再使用默认摘要锁定：
+可以提前导入对应基础镜像，再指定本地标签：
 
 ```bash
 BASE_IMAGE=hyper-rl:consistency-v0.30.0-cann9.2.1-arm64 bash build.sh
 ```
 
 A3 安装包也可提前放在本目录，文件名为 `Ascend-cann-A3-ops_9.2.1_linux-aarch64.run`。安装前执行官方 `--check`，这不等于额外的独立发布者 SHA256 校验。安装使用 `--quiet` 参数，需遵守厂商许可。离线编译还取决于基础镜像已有的构建依赖及缓存。
+
+默认按标签获取基础镜像。如需固定镜像版本，应使用仓库的 manifest digest（RepoDigest）覆盖 `BASE_IMAGE`，不能用本地 image ID 代替。
 
 ## 已安装的 wheel
 
