@@ -1,6 +1,6 @@
 # A3 single-node MoE launcher
 
-This branch is based on official `mindspore-ai/hyper-rl` master commit `71e2ad9cb16f680dffb9ba54a2a17ab5c003bc39`. Only this document, the A3 launcher and its container compatibility helper are added; all existing upstream files are preserved.
+This branch is based on official `mindspore-ai/hyper-rl` master commit `71e2ad9cb16f680dffb9ba54a2a17ab5c003bc39`. Only this document and the A3 launcher are added; all existing upstream files are preserved.
 
 Clone the branch on the A3 host, then run with 16 idle logical NPUs:
 
@@ -38,4 +38,4 @@ Validation: shell syntax and mocked Docker argument forwarding checked. This lau
 
 ## Transformers MoE layout compatibility
 
-Before training, the launcher runs patch_a3_moe_layout.py inside the disposable container. For Transformers 5.14.1 it changes only Qwen3MoeSparseMoeBlock flatten from view to reshape, allowing noncontiguous hidden states produced by distributed execution. It preserves tensor values and element order, with a copy when needed. Other versions or unexpected source patterns fail explicitly. The helper records before/after SHA256 in the result root as moe-layout-compatibility.json. The host installation and existing image remain unchanged. Tested against the actual image in a disposable CPU-only container, including repeated application; A3 end-to-end execution still requires validation.
+Before training, the launcher runs its embedded Python compatibility patch inside the disposable container. For Transformers 5.14.1 it changes only Qwen3MoeSparseMoeBlock flatten from view to reshape, allowing noncontiguous hidden states produced by distributed execution. It preserves tensor values and element order, with a copy when needed. Other versions or unexpected source patterns fail explicitly. The embedded patch records before/after SHA256 in the result root as moe-layout-compatibility.json. The host installation and existing image remain unchanged. Tested against the actual image in a disposable CPU-only container, including repeated application; A3 end-to-end execution still requires validation.
