@@ -42,6 +42,7 @@ exec docker run --rm --privileged --network host --ipc host --shm-size 64g \
         set -eo pipefail
         source /usr/local/Ascend/cann/set_env.sh
         export PYTHONPATH=/repo:${PYTHONPATH:-}
+        python examples/gsm8k/patch_a3_moe_layout.py
         bash docker/install_runtime.sh
         exec bash examples/gsm8k/scripts/run_qwen3_moe_16npu.sh "$@"
     ' run-moe-a3 "$mode" "$steps" "$@"
