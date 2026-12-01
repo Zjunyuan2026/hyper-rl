@@ -6,6 +6,10 @@ if [[ $(uname -m) != aarch64 ]]; then
     exit 1
 fi
 command -v docker >/dev/null
+if ! docker buildx version >/dev/null 2>&1; then
+    echo 'Docker Buildx is required. Install the Docker buildx plugin before building.' >&2
+    exit 1
+fi
 sha256sum -c BUNDLE_SHA256SUMS
 installer=Ascend-cann-A3-ops_9.2.1_linux-aarch64.run
 url='https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1/Ascend-cann-A3-ops_9.2.1_linux-aarch64.run'

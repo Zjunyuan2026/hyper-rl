@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# Use the bundled BuildKit frontend; no Docker Hub frontend pull is needed.
 # Consolidated from historical backup 97f73f8732d9d7e6a595bb8dfef9f717d83373e0.
 ARG BASE_IMAGE=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:consistency-v0.30.0-cann9.2.1-arm64
 

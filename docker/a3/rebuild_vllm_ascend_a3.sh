@@ -60,6 +60,13 @@ printf 'SOC_VERSION=%s\nMAX_JOBS=%s\n' "$SOC_VERSION" "$MAX_JOBS" > "$record_dir
 git -C "$source_dir" rev-parse HEAD > "$record_dir/source-commit.txt"
 git -C "$source_dir" diff > "$record_dir/source-before.patch"
 
+# The base image contains stale egg-info with pre-patch dependency constraints.
+# Regenerate it from the preserved source instead of reusing the A2 build metadata.
+if [[ -d "$source_dir/vllm_ascend.egg-info" ]]; then
+    cp -a "$source_dir/vllm_ascend.egg-info" "$record_dir/egg-info-before"
+    rm -rf /vllm-workspace/vllm-ascend/vllm_ascend.egg-info
+fi
+
 # These are generated A2 outputs in the derived image, never host directories.
 rm -rf /vllm-workspace/vllm-ascend/build /vllm-workspace/vllm-ascend/csrc/build \
     /vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom

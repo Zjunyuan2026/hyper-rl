@@ -7,7 +7,7 @@ cd docker/a3
 bash build.sh
 ```
 
-需要 Docker（支持 BuildKit）、bash、curl、sha256sum 和网络。脚本校验本目录文件及 wheel 的 SHA256，自动下载 A3 算子安装包，再构建镜像。构建不占用 NPU，但需要足够的 CPU、内存和磁盘：基础镜像约 25.3 GB，安装包约 2.5 GB，另需解包和编译空间。
+需要 Docker（支持 BuildKit）、Docker Buildx 插件、bash、curl、sha256sum 和网络。先用 `docker buildx version` 确认插件可用；缺少时构建脚本会在下载前退出。脚本校验本目录文件及 wheel 的 SHA256，自动下载 A3 算子安装包，再构建镜像。构建不占用 NPU，但需要足够的 CPU、内存和磁盘：基础镜像约 25.3 GB，安装包约 2.5 GB，另需解包和编译空间。
 
 ## 基础镜像与 A3 适配
 
@@ -50,4 +50,8 @@ MAX_JOBS=4 bash build.sh
 
 镜像包含运行依赖，不包含模型、数据、项目源码和宿主机驱动。运行时需要兼容的 A3 驱动、设备映射以及源码、模型和数据挂载；HyperRL 继续从源码运行。该目录不修改训练启动器行为。
 
-Dockerfile 合并自历史 A3 适配流程，并增加 wheel 安装与校验。发布时完成静态检查及文件哈希检查，尚未在全新 ARM64 主机重新构建或在 A3 上验收，构建成功也不代表完整模型训练通过。
+Dockerfile 合并自历史 A3 适配流程，并增加 wheel 安装与校验。2026-12-01 已在 ARM64 A2 服务器实际构建成功（Docker 27.2.0、Buildx 0.19.3、MAX_JOBS=32），最终退出码为 0。验证镜像 ID 为 `sha256:7322b75c2bf2b790377995266c0080abba9261cbc378aea483502d9a3014e106`。
+
+构建及最终镜像检查确认：CANN A3 ops 9.2.1、vLLM-Ascend 构建标记 A3、四个 wheel 的版本及 SHA256 均通过，`pip check` 无冲突。实际构建修复了缺少 Buildx 时未提前报错、额外 Docker Hub 前端拉取依赖，以及基础镜像源码树旧 `egg-info` 导致 FastAPI 约束回退的问题。重编译前保留旧元数据记录并清理生成物，不降级 FastAPI、不绕过依赖检查。
+
+本次构建未挂载 NPU，不能作为 A3 内核运行或训推一致性验收。完整模型两步测试及数值一致性检查仍需在 A3 上完成。
