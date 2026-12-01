@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!rebuild_vllm_ascend_a3.sh
+!Ascend-cann-A3-ops_9.2.1_linux-aarch64.run
+!wheels/
+!wheels/**
+!verify_wheels.py
