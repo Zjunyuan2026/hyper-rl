@@ -1,9 +1,9 @@
-# Source in bash before running the full gate. Scope all paths to this job.
-_gate_cann=${HYPER_RL_CANN_ROOT:-"$HOME/.local/share/hyper-rl-cann"}
-source "$_gate_cann/cann/set_env.sh" || return 1
-source "$_gate_cann/nnal/atb/set_env.sh" || return 1
-_gate_cxx=${HYPER_RL_CXX_LIB:-"$HOME/.local/share/hyper-rl-gate-cxx/lib"}
-if [[ -d "$_gate_cxx" ]]; then
-    export LD_LIBRARY_PATH="$_gate_cxx:${LD_LIBRARY_PATH:-}"
+# The worker initializes its CANN and ATB environment before entering the job.
+# Optionally load a compatible C++ runtime explicitly selected by the worker.
+if [[ -n ${HYPER_RL_CXX_LIB:-} ]]; then
+    if [[ ! -d "$HYPER_RL_CXX_LIB" ]]; then
+        echo "Missing C++ runtime directory: $HYPER_RL_CXX_LIB" >&2
+        return 1
+    fi
+    export LD_LIBRARY_PATH="$HYPER_RL_CXX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-unset _gate_cann _gate_cxx
