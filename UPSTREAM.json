@@ -1,0 +1,13 @@
+{
+  "source_commit": "cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d",
+  "source_subdirectory": "hyper_parallel/rl",
+  "hyper_version": "1.2.0.dev20261128+gcb2dabb5",
+  "wheel_manifest": ".artifacts/manifest.json",
+  "runtime": "source checkout, no editable HyperRL installation",
+  "source_repository": "https://github.com/mindspore-ai/hyper-parallel",
+  "source_branch": "master",
+  "upstream_base_version": "1.2.0.dev0",
+  "version_note": "Local build identifier for the pinned source commit; not an official upstream release.",
+  "wheel_platform": "CPython 3.12 / Linux aarch64",
+  "developer_scaffold": "Adapted from the agreed hyper_rl_test layout; runtime, examples, docs and tests extracted from the source_commit above."
+}

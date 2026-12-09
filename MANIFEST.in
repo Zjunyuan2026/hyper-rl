@@ -1,0 +1,4 @@
+include requirements.txt
+include LICENSE
+include README*.md
+recursive-include hyper_rl *.yaml *.yml *.json *.txt *.sh *.patch
