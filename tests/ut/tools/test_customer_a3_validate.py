@@ -14,9 +14,12 @@
 # ============================================================================
 """CPU tests for shutdown ordering without importing Torch or vLLM."""
 import ast
+import inspect
+import linecache
 from pathlib import Path
 import signal
 import subprocess
+import textwrap
 from types import SimpleNamespace
 import unittest
 
@@ -123,6 +126,41 @@ class ShutdownTests(unittest.TestCase):
         events, waits = self.run_close(missing=True)
         self.assertEqual(events, [("pid", 321, signal.SIGTERM)])
         self.assertEqual(waits, [])
+
+    def test_inspected_class_method_is_validated_without_class_indentation(self):
+        path = Path(__file__).parents[3] / "hyper_rl/rollout/vllm.py"
+        original = path.read_text(encoding="utf-8")
+        tree = ast.parse(original)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "VLLMHTTPClient")
+        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "close")
+        source = "class InspectedClient:\n" + "".join(original.splitlines(keepends=True)[
+            method.lineno - 1:method.end_lineno])
+        filename = "<validation-inspected-client>"
+        linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+        try:
+            namespace = {}
+            exec(compile(source, filename, "exec"), namespace)
+            extracted = inspect.getsource(namespace["InspectedClient"].close)
+            self.assertTrue(extracted.startswith("    def close"))
+            patched = validate.patch_client(extracted)
+            compiled = compile(textwrap.dedent(patched), "<worker-close>", "exec")
+            exec(compiled, namespace)
+            self.assertTrue(callable(namespace["close"]))
+            self.assertEqual(patched, validate.patch_client(patched))
+        finally:
+            linecache.cache.pop(filename, None)
+
+    def test_invalid_method_syntax_is_still_rejected(self):
+        source = (
+            "    def close(self):\n"
+            "        parent_running = self._process.poll() is None\n"
+            "        try:\n"
+            "            os.killpg(process_group_id, signal.SIGTERM)\n"
+            "        except ProcessLookupError\n"
+            "            pass\n"
+        )
+        with self.assertRaises(SyntaxError):
+            validate.patch_client(source)
 
 
 if __name__ == "__main__":

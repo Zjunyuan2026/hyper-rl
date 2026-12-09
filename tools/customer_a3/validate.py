@@ -69,7 +69,8 @@ def patch_client(text):
     if text.count(old) != 1 or "parent_running = self._process.poll() is None" not in text:
         raise RuntimeError("Unrecognized Hyper-RL close() implementation; no patch applied")
     result = text.replace(old, new, 1)
-    ast.parse(result)
+    # inspect.getsource(bound_class_method) retains its class indentation.
+    ast.parse(textwrap.dedent(result))
     return result
 
 
