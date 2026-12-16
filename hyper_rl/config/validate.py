@@ -36,7 +36,7 @@ from hyper_rl.config.schema import (
     AsyncTrainingConfig, ColocateAsyncConfig, _EXPECTED_TOP_LEVEL, _HCCL_MAX_PORT, _HCCL_MIN_PORT,
     _async_integer, _normalize_dtype_name, _optimizer_fp32_main_params, _positive_integer,
     _require_async, _trainer_topology, _trainer_world_size, build_model_registration,
-    optional_mapping, required_mapping, router_replay_mode, uses_colocated_vllm,
+    optional_mapping, required_mapping, router_replay_mode, uses_colocated_rollout, uses_colocated_vllm,
 )
 
 
@@ -345,8 +345,58 @@ def _validate_trainer_ep(accelerator: Mapping[str, Any]) -> None:
             raise ValueError(f"Qwen3 dense requires train.accelerator.{name}=1")
 
 
+def _validate_sglang(config: Mapping[str, Any], model: ModelRegistration) -> None:
+    """Constrain the synchronous path to one local SGLang server per trainer DP rank."""
+    rollout, train = config["rollout"], config["train"]
+    server = required_mapping(rollout, "sglang")
+    sync = required_mapping(server, "weight_sync")
+    mesh = train["accelerator"]
+    if model.family != "qwen3_moe" or config["model"].get("registry_name") != "qwen3_30b_a3b":
+        raise ValueError("SGLang requires Qwen3-30B-A3B")
+    if config["algorithm"]["name"] != "grpo" or server.get("deployment") != "colocated":
+        raise ValueError("SGLang requires colocated GRPO")
+    if (config["agentic"].get("interaction_mode") != "single_turn"
+            or config["agentic"].get("runner", "internal") != "internal"
+            or router_replay_mode(config) != "disabled" or "vllm" in rollout
+            or "reward_model" in config or parse_distillation_config(config.get("distillation")).enabled):
+        raise ValueError("SGLang requires internal single-turn rollout without replay, RM or distillation")
+    if rollout.get("collect_log_probs", True) and (
+        rollout.get("temperature", 1.0) != 1.0 or rollout.get("top_p", 1.0) != 1.0
+        or rollout.get("top_k", -1) not in (-1, 0)
+    ):
+        raise ValueError("SGLang raw probability diagnostics require untruncated temperature=1 sampling")
+    if train.get("old_log_prob_source") != "actor" or not mesh.get("offload_during_rollout"):
+        raise ValueError("SGLang requires Actor anchors and offload_during_rollout")
+    dp = _positive_integer(server, "data_parallel_size", "rollout.sglang")
+    tp = _positive_integer(server, "tensor_parallel_size", "rollout.sglang")
+    if (tp != mesh.get("tp", 1) or dp * tp != _trainer_world_size(mesh)
+            or mesh.get("cp", 1) != 1 or mesh.get("pp", 1) != 1):
+        raise ValueError("SGLang DP/TP must match trainer DP/TP with CP=PP=1")
+    _validate_moe_parallelism(mesh, model)
+    port = _positive_integer(server, "port", "rollout.sglang")
+    base = _positive_integer(server, "server_hccl_if_base_port", "rollout.sglang")
+    if not (1024 <= port and port + 100 * dp < base and base + dp * 100 <= 65535):
+        raise ValueError("Invalid SGLang replica HTTP/HCCL port ranges")
+    for field in ("startup_timeout", "request_timeout", "context_length"):
+        _positive_integer(server, field, "rollout.sglang")
+    if config["data"]["max_prompt_length"] + rollout["max_new_tokens"] > server["context_length"]:
+        raise ValueError("SGLang context_length must cover the prompt and generation budgets")
+    if not 0 < float(server.get("mem_fraction_static", 0)) < 1:
+        raise ValueError("SGLang mem_fraction_static must be between zero and one")
+    if server.get("dtype") != "bfloat16" or not isinstance(server.get("enable_memory_saver"), bool):
+        raise ValueError("SGLang requires bfloat16 and an explicit boolean enable_memory_saver")
+    if sync.get("strategy") != "full_gather" or sync.get("transport") != "disk":
+        raise ValueError("SGLang requires full_gather and disk transport")
+    _positive_integer(sync, "bucket_size_mb", "rollout.sglang.weight_sync")
+    if not isinstance(sync.get("staging_dir"), str) or not Path(sync["staging_dir"]).is_absolute():
+        raise ValueError("SGLang requires an absolute staging_dir")
+
+
 def _validate_model_scope(config: Mapping[str, Any], model: ModelRegistration) -> None:
     """Validate checkpoint-specific RL boundaries before constructing roles."""
+    if config["rollout"].get("engine") == "sglang":
+        _validate_sglang(config, model)
+        return
     _validate_router_replay(config, model)
     accelerator = required_mapping(required_mapping(config, "train"), "accelerator")
     if model.family == "qwen3":
@@ -800,7 +850,7 @@ def _validate_training_residency(config: Mapping[str, Any], algorithm: RLAlgorit
         raise ValueError("train.accelerator.comm_fusion_zero_copy must be a boolean or null")
     if not isinstance(train.get("gradient_sync_each_micro_batch", False), bool):
         raise ValueError("train.gradient_sync_each_micro_batch must be a boolean")
-    if uses_colocated_vllm(config) and not accelerator.get("cpu_offload", False):
+    if uses_colocated_rollout(config) and not accelerator.get("cpu_offload", False):
         if algorithm.name != "grpo":
             raise ValueError("Colocated device-resident training requires GRPO")
 
@@ -808,7 +858,7 @@ def _validate_training_residency(config: Mapping[str, Any], algorithm: RLAlgorit
     if reference_offload != accelerator.get("cpu_offload", False) and algorithm.name != "grpo":
         raise ValueError("Independent Reference offload requires GRPO")
     if accelerator.get("offload_during_rollout", False) and (
-        not uses_colocated_vllm(config) or algorithm.name != "grpo"
+        not uses_colocated_rollout(config) or algorithm.name != "grpo"
         or parse_distillation_config(config.get("distillation")).enabled or "reward_model" in config
     ):
         raise ValueError(

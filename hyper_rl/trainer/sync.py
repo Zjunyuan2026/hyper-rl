@@ -18,7 +18,7 @@ from typing import Any, Mapping, Optional
 import torch
 import torch.distributed as dist
 from hyper_rl.distillation.monitoring import validate_probability_gate
-from hyper_rl.config.schema import required_mapping, uses_colocated_vllm
+from hyper_rl.config.schema import required_mapping, uses_colocated_rollout
 from hyper_rl.data.experience import pad_agent_call_batch_for_dp
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.data.prompts import build_prompt_records
@@ -140,7 +140,7 @@ class SyncTrainer:
                 step=self.state.global_step,
                 sample_tables={"validation/samples": validation_samples},
             )
-        if save_final and uses_colocated_vllm(self.resolved_config):
+        if save_final and uses_colocated_rollout(self.resolved_config):
             self._close_rollout_for_final_checkpoint()
         self.checkpoints.finalize(self.state)
         return True
@@ -324,7 +324,7 @@ class SyncTrainer:
                 samples=samples,
                 sample_tables={"validation/samples": validation_samples},
             )
-        if checkpoint_will_save and uses_colocated_vllm(self.resolved_config):
+        if checkpoint_will_save and uses_colocated_rollout(self.resolved_config):
             if step == self.state.max_steps:
                 self._close_rollout_for_final_checkpoint()
             else:
@@ -338,7 +338,7 @@ class SyncTrainer:
         )
         if (
             checkpoint_will_save
-            and uses_colocated_vllm(self.resolved_config)
+            and uses_colocated_rollout(self.resolved_config)
             and step < self.state.max_steps
         ):
             self.residency.release()

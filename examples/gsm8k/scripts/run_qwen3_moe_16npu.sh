@@ -19,12 +19,13 @@ set -euo pipefail
 mode=${1:-}
 if (( $# )); then shift; fi
 steps=3
+if [[ "$mode" == sglang ]]; then steps=2; fi
 if (( $# )) && [[ $1 != --* ]]; then
     steps=$1
     shift
 fi
-if [[ ! $mode =~ ^(native|unified)$ || ! $steps =~ ^(2|3|50)$ ]]; then
-    echo "Usage: $0 {native|unified} [2|3|50] [--section.field=value ...]" >&2
+if [[ ! $mode =~ ^(native|unified|sglang)$ || ! $steps =~ ^(2|3|50)$ ]]; then
+    echo "Usage: $0 {native|unified|sglang} [2|3|50] [--section.field=value ...]" >&2
     exit 2
 fi
 
@@ -40,7 +41,11 @@ done
 command -v npu-smi >/dev/null
 mkdir -p -- "$(dirname -- "$result")"
 mkdir -- "$result"
-exec > >(tee "$result/train.log") 2>&1
+if [[ "$mode" == sglang ]]; then
+    exec > >(tee "$result/launcher.log") 2>&1
+else
+    exec > >(tee "$result/train.log") 2>&1
+fi
 echo "Run directory: $result"
 cd "$repo"
 
@@ -85,7 +90,7 @@ trap finish EXIT
     printf 'mode=%s steps=%s devices=%s model=%s data=%s\n' "$mode" "$steps" "$ASCEND_RT_VISIBLE_DEVICES" "$model" "$data"
     sha256sum "$config" "$model/config.json" "$data/train.parquet" "$data/test.parquet"
     df -h "$result"
-    python - "$model/config.json" <<'PY'
+    python - "$model/config.json" "$mode" <<'PY'
 import json
 import sys
 from importlib.metadata import version
@@ -97,7 +102,8 @@ with open(sys.argv[1]) as f:
 print("model:", model["model_type"], "layers:", model["num_hidden_layers"], "experts:", model.get("num_experts"))
 if (model["model_type"], model["num_hidden_layers"], model.get("num_experts")) != ("qwen3_moe", 48, 128):
     raise SystemExit("Expected the full Qwen3-30B-A3B checkpoint")
-for name in ("torch", "torch-npu", "vllm", "vllm-ascend"):
+packages = ("safetensors",) if sys.argv[2] == "sglang" else ("vllm", "vllm-ascend")
+for name in ("torch", "torch-npu", *packages):
     print(name, version(name))
 count = torch.npu.device_count()
 print("Visible NPUs:", count)
@@ -115,10 +121,39 @@ overrides=(
     "--train.max_steps=$steps" "--train.checkpoint.save_final=$save_final"
     "--train.checkpoint.output_dir=$result/checkpoints"
 )
+if [[ "$mode" == sglang ]]; then
+    overrides+=("--rollout.sglang.weight_sync.staging_dir=$result/sglang_weights")
+    inference_python=${HYPER_RL_SGLANG_PYTHON:-$(command -v python)}
+    if [[ ! -x "$inference_python" || "$inference_python" != /* ]]; then
+        echo "Expected an absolute SGLang interpreter or wrapper path" >&2
+        exit 2
+    fi
+    export HYPER_RL_SGLANG_PYTHON="$inference_python"
+    preflight=()
+    for arg in "${overrides[@]}"; do
+        case "$arg" in
+            --rollout.sglang.enable_memory_saver=true) preflight=(--memory-saver) ;;
+            --rollout.sglang.enable_memory_saver=false) preflight=() ;;
+        esac
+    done
+    env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u CONDA_PREFIX "$inference_python" \
+        "$scripts/check_sglang_ascend.py" "$model" "$result" "${preflight[@]}" | tee -a "$result/run-info.txt"
+    if [[ "$steps" == 2 ]]; then
+        overrides+=("--train.learning_gate.enabled=true" "--train.learning_gate.require_mixed_rewards=true")
+    fi
+fi
 printf 'override=%s\n' "${overrides[@]}" >> "$result/run-info.txt"
 threads=$(python -m hyper_rl.utils.cpu_threads --config "$config" --local-world-size 16 --report "$result/cpu-threads.json" "${overrides[@]}")
 export OMP_NUM_THREADS="$threads" MKL_NUM_THREADS="$threads"
 sample_resources > "$result/resources.log" 2>&1 &
 monitor_pid=$!
-python -m torch.distributed.run --standalone --local-addr=127.0.0.1 --nnodes=1 --nproc-per-node=16 \
-    scripts/train_rl.py "$config" "${overrides[@]}"
+launch=(python -m torch.distributed.run --standalone --local-addr=127.0.0.1 --nnodes=1 --nproc-per-node=16
+    scripts/train_rl.py "$config" "${overrides[@]}")
+if [[ "$mode" == sglang ]]; then
+    "${launch[@]}" 2>&1 | tee "$result/train.log"
+else
+    "${launch[@]}"
+fi
+if [[ "$mode" == sglang && "$steps" == 2 ]]; then
+    python "$scripts/check_sglang_two_steps.py" "$result/train.log"
+fi

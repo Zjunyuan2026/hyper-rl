@@ -59,6 +59,14 @@ def optional_mapping(config: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     return value
 
 
+def uses_colocated_rollout(config: Mapping[str, Any]) -> bool:
+    """Share residency and checkpoint transitions across colocated backends."""
+    rollout = config.get("rollout", {})
+    if isinstance(rollout, Mapping) and rollout.get("engine") == "sglang":
+        return optional_mapping(rollout, "sglang").get("deployment") == "colocated"
+    return uses_colocated_vllm(config)
+
+
 def uses_colocated_vllm(config: Mapping[str, Any]) -> bool:
     """Return whether rollout shares each trainer rank's NPU."""
     rollout = config.get("rollout", {})

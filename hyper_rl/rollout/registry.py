@@ -45,3 +45,10 @@ def _build_vllm(*, config: Mapping[str, Any], model: ModelRegistration) -> Gener
     """Import the native service only when constructing this selected backend."""
     from hyper_rl.rollout.vllm import build_vllm_engine
     return build_vllm_engine(config, model)
+
+
+@ROLLOUT_ENGINES.register("sglang")
+def _build_sglang(*, config: Mapping[str, Any], model: ModelRegistration) -> GenerationEngine:
+    """Keep SGLang optional for existing deployments."""
+    from hyper_rl.rollout.sglang import SGLangGenerationEngine
+    return SGLangGenerationEngine(config["sglang"], model)

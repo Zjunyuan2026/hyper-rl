@@ -473,7 +473,7 @@ def test_trainer_completes_metrics_and_evaluation_after_published_step(
         "enforce_learning_gate",
         lambda *_args, **_kwargs: calls.append("gate"),
     )
-    monkeypatch.setattr(trainer_module, "uses_colocated_vllm", lambda _config: False)
+    monkeypatch.setattr(trainer_module, "uses_colocated_rollout", lambda _config: False)
 
     SyncTrainer._complete_step(
         trainer,
@@ -1505,7 +1505,7 @@ def test_trainer_complete_step_coordinates_colocated_checkpoint_residency(
     )
     trainer.residency.release = lambda: calls.append("release")
     trainer.residency.move = lambda *, offload: calls.append("offload" if offload else "restore")
-    monkeypatch.setattr(trainer_module, "uses_colocated_vllm", lambda _config: True)
+    monkeypatch.setattr(trainer_module, "uses_colocated_rollout", lambda _config: True)
     monkeypatch.setattr(trainer_module, "summarize_rollout", lambda *_args, **_kwargs: ({}, []))
     monkeypatch.setattr(trainer_module, "build_training_metrics", lambda **_kwargs: {})
     monkeypatch.setattr(trainer_module, "enforce_learning_gate", lambda *_args, **_kwargs: None)
@@ -1775,7 +1775,7 @@ class TestTrainingContracts(unittest.TestCase):
         with patch.object(trainer_module, "summarize_rollout", return_value=({}, [])), patch.object(
                 trainer_module, "build_training_metrics", return_value={"train/gradient_norm": 1.0}), patch.object(
                 trainer_module, "enforce_learning_gate"), patch.object(
-                trainer_module, "uses_colocated_vllm", return_value=True):
+                trainer_module, "uses_colocated_rollout", return_value=True):
             SyncTrainer._complete_step(trainer, step=2, batch={}, rollout=object(), actor_update=update,
                                    critic_update=None, diagnostic_metrics={})
         self.assertEqual(events, ["evaluate", "close", "save"])

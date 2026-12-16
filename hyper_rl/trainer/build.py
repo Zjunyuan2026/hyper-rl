@@ -35,7 +35,7 @@ from hyper_rl.algorithm.loss import build_algorithm
 from hyper_rl.distillation.config import parse_distillation_config
 from hyper_rl.distillation.teacher import TeacherManager
 from hyper_rl.trainer.checkpoint import CheckpointResources, RLCheckpointManager
-from hyper_rl.config.schema import build_model_registration, required_mapping, router_replay_mode, uses_colocated_vllm
+from hyper_rl.config.schema import build_model_registration, required_mapping, router_replay_mode, uses_colocated_rollout
 from hyper_rl.config.resolve import build_runtime_config, resolve_router_replay_config, resolve_unified_execution_config
 from hyper_rl.config.limits import resolve_vllm_automatic_limits
 from hyper_rl.config.validate import validate_config
@@ -225,6 +225,12 @@ class _TrainerBuilder:
                 f"world_size={world_size}, expected_world_size={expected_world_size}"
             )
         rollout_config = required_mapping(self.resolved_config, "rollout")
+        if rollout_config.get("engine") == "sglang":
+            if int(os.environ.get("LOCAL_WORLD_SIZE", "0")) != world_size:
+                raise ValueError("SGLang requires a single torchrun node")
+            if (torch.accelerator.current_accelerator() or torch.device("cpu")).type != "npu":
+                raise ValueError("SGLang rollout requires the Torch NPU backend")
+            return
         if rollout_config.get("engine") != "vllm":
             return
         vllm_config = required_mapping(rollout_config, "vllm")
@@ -266,7 +272,7 @@ class _TrainerBuilder:
         self.residency = TrainingResidency(
             actor=self.actor, reference_actor=self.reference_actor, critic=self.critic,
             device=self.device, run_synchronized=self._run_rank_synchronized,
-            colocated=uses_colocated_vllm(self.resolved_config),
+            colocated=uses_colocated_rollout(self.resolved_config),
             cpu_offload=self.resolved_config["train"]["accelerator"].get("cpu_offload", True),
             offload_manager=offload_manager,
         )

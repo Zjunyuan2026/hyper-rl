@@ -139,3 +139,12 @@ bash "$runner" unified 50
 轮次上限及观察预算，也可使用 CLI 覆盖本次运行的这些设置。
 
 rollout 配置见 [vLLM 指南](../../docs/vllm_rollout.zh.md)。
+
+## SGLang 单机 16 卡实验
+
+Qwen3-30B-A3B 的同步 GRPO 新增了[实验配方](configs/qwen3_30b_a3b_gsm8k_sglang_16npu.yaml)。
+运行前请检查[环境、全量权重临时空间和验收要求](../../docs/sglang.md)。该配方尚未完成 NPU 验收。
+
+```bash
+bash examples/gsm8k/scripts/run_qwen3_moe_16npu.sh sglang 2
+```
