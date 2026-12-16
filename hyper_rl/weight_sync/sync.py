@@ -64,7 +64,7 @@ def synchronize_error(local_error: Optional[Exception], operation: str) -> None:
         None if local_error is None else str(local_error),
     )
     if any(error is not None for error in errors):
-        raise RuntimeError(f"{operation} failed on at least one rank: {errors}")
+        raise RuntimeError(f"{operation} failed on at least one rank: {errors}") from local_error
 
 
 def synchronized_call(operation: str, callback: Callable[[], Any]) -> Any:

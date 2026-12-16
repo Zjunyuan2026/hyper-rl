@@ -117,6 +117,36 @@ bash examples/gsm8k/scripts/run_qwen3_moe_16npu.sh sglang 2
 可以显式追加 `--rollout.sglang.enable_memory_saver=true`。该模式通过 release/resume 接口切换内存，
 调用 update_weights_from_disk 并清空旧缓存。两种模式均要求所有副本成功，不自动切换模式。
 
+## A3 首轮联调日志
+
+在仓库根目录设置好上述模型路径和推理解释器。先选择两张已分配的空闲卡，在 Bash 子进程中执行探针。
+子进程退出后，双卡可见性设置不会影响后续 16 卡训练。
+
+~~~bash
+(
+  diag=$(mktemp -d) || exit 1
+  echo "Probe directory: $diag"
+  export HYPER_RL_SGLANG_LOG_DIR="$diag/sglang"
+  status=0
+  ASCEND_RT_VISIBLE_DEVICES=0,1 python -m examples.gsm8k.scripts.probe_sglang_tp \
+    --model "$GSM8K_MODEL" > "$diag/probe.log" 2>&1 || status=$?
+  echo "$status" > "$diag/exit_code"
+  python examples/gsm8k/scripts/summarize_sglang_run.py "$diag" | tee "$diag/diagnostics.txt"
+  exit "$status"
+)
+~~~
+
+探针成功后再运行上面的 16 卡两步命令。启动器退出时会生成 diagnostics.txt。
+若进程卡住或被强制终止，可使用下面的命令读取当前日志。将 RUN_DIR 设为启动时打印的结果目录。
+
+~~~bash
+python examples/gsm8k/scripts/summarize_sglang_run.py "$RUN_DIR" > "$RUN_DIR/diagnostics-live.txt"
+~~~
+
+先提供执行命令和摘要，检查并删除其中的敏感路径、数据及凭据。摘要只做有限的脱敏。
+如需追查启动失败，按 SGLANG_START 对应的副本和策略版本查找 sglang/replica-*-v*.log。
+同版本重复启动会追加到同一个文件。若出现 OOM，保留 resources.log 中故障时间附近的采样。
+
 ## CPU 测试
 
 在安装项目测试依赖的环境执行以下命令。测试通过模拟服务和小张量检查接口，无需启动推理服务。

@@ -16,6 +16,7 @@
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 import shutil
 import tempfile
@@ -32,6 +33,9 @@ from hyper_rl.weight_sync.packed_weight import (
 from hyper_rl.weight_sync.sync import PolicySnapshot, coordinator_call, synchronized_call
 from hyper_rl.weight_sync.transfer import WeightSource
 from hyper_rl.workers.engine.model import ModelRegistration, resolve_vllm_model
+
+
+logger = logging.getLogger(__name__)
 
 
 class DiskPublisher:
@@ -143,11 +147,19 @@ class DiskPublisher:
             raise ValueError("SGLang policy version or weight bucket order differs across ranks")
         path = coordinator_call("SGLang create staging directory", lambda: self._create(snapshot.version))
         device = torch.device("npu", torch.get_device_module().current_device())
+        report_progress = not dist.is_initialized() or dist.get_rank() == 0
         for number, bucket in enumerate(buckets, 1):
-            packed = synchronized_call("SGLang gather", lambda selected=bucket: materialize_packed_weight_bucket(
-                state, selected, device=device,
-            ))
-            coordinator_call("SGLang write shard", lambda buf=packed, part=bucket, i=number: self._write(buf, part, i))
+            part = f"{number}/{len(buckets)} first={bucket.entries[0].name}"
+            if report_progress and (number == 1 or number % 25 == 0 or number == len(buckets)):
+                logger.info("SGLANG_STAGE version=%d bucket=%s bytes=%d", snapshot.version, part, bucket.total_bytes)
+            packed = synchronized_call(
+                f"SGLang gather {part}",
+                lambda selected=bucket: materialize_packed_weight_bucket(state, selected, device=device),
+            )
+            coordinator_call(
+                f"SGLang write shard {part}",
+                lambda buf=packed, selected=bucket, i=number: self._write(buf, selected, i),
+            )
             del packed
         size = sum(entry.num_bytes for bucket in buckets for entry in bucket.entries)
         coordinator_call("SGLang finish HF index", lambda: self._finish(size))

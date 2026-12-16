@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import signal
 import socket
 import subprocess
@@ -91,6 +92,11 @@ class SGLangClient:
             raise RuntimeError(
                 f"SGLang replica {self.replica} {route} HTTP {error.code}: {detail}"
             ) from error
+        except (URLError, TimeoutError, ConnectionError) as error:
+            if route == "health":
+                raise
+            raise RuntimeError(f"SGLang replica {self.replica} devices={self.devices} "
+                               f"port={self.port} route={route} failed: {error}") from error
         if route == "health":
             return None
         result = json.loads(body) if body else None
@@ -129,7 +135,19 @@ class SGLangClient:
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", self.port))
-        self.process = subprocess.Popen(command, env=env, start_new_session=True)
+        folder = os.environ.get("HYPER_RL_SGLANG_LOG_DIR")
+        if folder:
+            directory = Path(folder)
+            directory.mkdir(parents=True, exist_ok=True)
+            output = directory / f"replica-{self.replica}-v{version}.log"
+            with output.open("ab") as log:
+                self.process = subprocess.Popen(command, env=env, start_new_session=True,
+                                                stdout=log, stderr=subprocess.STDOUT)
+        else:
+            output = "inherited"
+            self.process = subprocess.Popen(command, env=env, start_new_session=True)
+        logger.info("SGLANG_START replica=%d version=%d devices=%s port=%d pid=%d log=%s",
+                    self.replica, version, self.devices, self.port, self.process.pid, output)
         deadline = time.monotonic() + self.config["startup_timeout"]
         while time.monotonic() < deadline:
             try:
@@ -138,7 +156,7 @@ class SGLangClient:
             except (URLError, TimeoutError, ConnectionError):
                 time.sleep(1)
         else:
-            raise TimeoutError(f"SGLang startup timed out on port {self.port}")
+            raise TimeoutError(f"SGLang replica {self.replica} startup timeout on port {self.port}, log={output}")
         self._verify_service(self.model_path, version)
         self._probe(version)
 
@@ -158,10 +176,13 @@ class SGLangClient:
 
     def _verify_service(self, path: str, version: int) -> None:
         info = self._request("server_info")
-        if (str(info["weight_version"]) != str(version) or info["model_path"] != path
-                or info["tp_size"] != self.config["tensor_parallel_size"]
-                or info["enable_memory_saver"] is not self.config["enable_memory_saver"]):
-            raise RuntimeError(f"SGLang service did not confirm the expected policy {version} and topology")
+        expected = {"weight_version": str(version), "model_path": path, "tp_size": self.config["tensor_parallel_size"],
+                    "enable_memory_saver": self.config["enable_memory_saver"]}
+        observed = {key: info.get(key) for key in expected}
+        observed["weight_version"] = str(observed["weight_version"])
+        if observed != expected:
+            raise RuntimeError(f"SGLang replica {self.replica} did not confirm policy: "
+                               f"expected={expected}, observed={observed}")
 
     def generate(self, prompts: list, settings: GenerationSettings, seeds: Optional[tuple], version: int) -> list:
         """Preserve request order with one output per explicit prompt row."""
@@ -223,4 +244,5 @@ class SGLangClient:
         except ProcessLookupError:
             pass
         self.process.wait(timeout=10)
+        logger.info("SGLANG_STOP replica=%d pid=%d exit=%s", self.replica, group, self.process.returncode)
         self.process = None

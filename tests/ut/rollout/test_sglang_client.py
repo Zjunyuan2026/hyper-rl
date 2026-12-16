@@ -34,7 +34,8 @@ def _row():
 
 
 def _client():
-    client = SGLangClient({"port": 30000, "server_hccl_if_base_port": 62000}, "/model", 0, "0,1")
+    client = SGLangClient({"port": 30000, "server_hccl_if_base_port": 62000, "tensor_parallel_size": 2,
+                           "enable_memory_saver": False}, "/model", 0, "0,1")
     client._request = Mock(return_value=[_row()])
     return client
 
@@ -91,3 +92,16 @@ def test_decode_probe_rejects_short_response():
     client.generate = Mock(return_value=[([1], [-0.1], "stop")])
     with pytest.raises(RuntimeError, match="prefill/decode"):
         client._probe(3)
+
+
+def test_request_timeout_identifies_replica():
+    """Keep the transport error and point to the failing server."""
+    client = SGLangClient({"port": 30000, "server_hccl_if_base_port": 62000, "request_timeout": 5},
+                          "/model", 1, "2,3")
+    client.process = Mock()
+    client.process.poll.return_value = None
+    client.http = Mock()
+    client.http.open.side_effect = TimeoutError("timeout")
+    with pytest.raises(RuntimeError, match="replica 1 devices=2,3 port=30100 route=generate") as error:
+        client._request("generate")
+    assert isinstance(error.value.__cause__, TimeoutError)

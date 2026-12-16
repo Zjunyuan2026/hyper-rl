@@ -32,16 +32,13 @@ fi
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd -- "$scripts/../../.." && pwd)
 config="$scripts/../configs/qwen3_30b_a3b_gsm8k_${mode}_16npu.yaml"
-model=$(realpath -- "${GSM8K_MODEL:-/models/Qwen3-30B-A3B}")
-data=$(realpath -- "${GSM8K_DATA:-/data/gsm8k}")
+model=$(realpath -m -- "${GSM8K_MODEL:-/models/Qwen3-30B-A3B}")
+data=$(realpath -m -- "${GSM8K_DATA:-/data/gsm8k}")
 result=$(realpath -m -- "${GSM8K_RESULTS:-$PWD/results}/${mode}-${steps}step-$(date +%Y%m%d-%H%M%S)")
-for file in "$model/config.json" "$data/train.parquet" "$data/test.parquet"; do
-    [[ -r "$file" ]] || { echo "Missing input: $file" >&2; exit 1; }
-done
-command -v npu-smi >/dev/null
 mkdir -p -- "$(dirname -- "$result")"
 mkdir -- "$result"
 if [[ "$mode" == sglang ]]; then
+    export HYPER_RL_SGLANG_LOG_DIR="$result/sglang"
     exec > >(tee "$result/launcher.log") 2>&1
 else
     exec > >(tee "$result/train.log") 2>&1
@@ -82,11 +79,26 @@ finish() {
     fi
     printf '%s\n' "$status" > "$result/exit_code"
     date --iso-8601=seconds >> "$result/run-info.txt"
+    if [[ "$mode" == sglang ]]; then
+        printf 'last_stage=%s exit_code=%s\n' "$stage" "$status" >> "$result/run-info.txt"
+        if python "$scripts/summarize_sglang_run.py" "$result" > "$result/diagnostics.txt"; then
+            echo "Diagnostics: $result/diagnostics.txt"
+        else
+            echo "Diagnostics unavailable, see $result/launcher.log" >&2
+        fi
+    fi
+    return "$status"
 }
+stage=inputs
 trap finish EXIT
+for file in "$model/config.json" "$data/train.parquet" "$data/test.parquet"; do
+    [[ -r "$file" ]] || { echo "Missing input: $file" >&2; exit 1; }
+done
+command -v npu-smi >/dev/null || { echo "Missing npu-smi" >&2; exit 1; }
+stage=training_environment
 {
     date --iso-8601=seconds
-    git rev-parse HEAD
+    git rev-parse HEAD 2>/dev/null || echo "Git revision unavailable"
     printf 'mode=%s steps=%s devices=%s model=%s data=%s\n' "$mode" "$steps" "$ASCEND_RT_VISIBLE_DEVICES" "$model" "$data"
     sha256sum "$config" "$model/config.json" "$data/train.parquet" "$data/test.parquet"
     df -h "$result"
@@ -122,6 +134,7 @@ overrides=(
     "--train.checkpoint.output_dir=$result/checkpoints"
 )
 if [[ "$mode" == sglang ]]; then
+    stage=sglang_preflight
     overrides+=("--rollout.sglang.weight_sync.staging_dir=$result/sglang_weights")
     inference_python=${HYPER_RL_SGLANG_PYTHON:-$(command -v python)}
     if [[ ! -x "$inference_python" || "$inference_python" != /* ]]; then
@@ -143,10 +156,12 @@ if [[ "$mode" == sglang ]]; then
     fi
 fi
 printf 'override=%s\n' "${overrides[@]}" >> "$result/run-info.txt"
+stage=configuration
 threads=$(python -m hyper_rl.utils.cpu_threads --config "$config" --local-world-size 16 --report "$result/cpu-threads.json" "${overrides[@]}")
 export OMP_NUM_THREADS="$threads" MKL_NUM_THREADS="$threads"
 sample_resources > "$result/resources.log" 2>&1 &
 monitor_pid=$!
+stage=distributed_training
 launch=(python -m torch.distributed.run --standalone --local-addr=127.0.0.1 --nnodes=1 --nproc-per-node=16
     scripts/train_rl.py "$config" "${overrides[@]}")
 if [[ "$mode" == sglang ]]; then
@@ -155,5 +170,6 @@ else
     "${launch[@]}"
 fi
 if [[ "$mode" == sglang && "$steps" == 2 ]]; then
+    stage=two_step_check
     python "$scripts/check_sglang_two_steps.py" "$result/train.log"
 fi
