@@ -8,7 +8,25 @@
 
 ## DeepSeek V4.1 单机同步训推测试
 
-从仓库根目录执行。训练和推理轮流使用同一组设备。启动参数依次为 **训练 DP、训练 TP、推理 DP、推理 TP**，两端的 DP × TP 均须等于可见设备数。EP 复用训练设备。
+从仓库根目录执行。训练和推理轮流使用同一组设备。启动参数依次为 **训练 DP、训练 TP、推理 DP、推理 TP**。训练 DP × TP × CP = 推理 DP × TP = 可见设备数。EP 复用训练设备。
+
+### 4L4E 八卡训练 CP
+
+沿用下方 A3 环境要求。设置容器内的模型、数据和输出路径。源码与模型可以只读挂载，日志目录需要可写并支持符号链接。
+使用同一个启动器，`CP` 默认为 1。以下命令固定推理 DP8、TP1 和全局 8 条提示，每次只运行一组。
+
+```bash
+export HF_MODEL=/models/DeepSeek-V41-tiny-4L-4E-hf VLLM_MODEL=/models/DeepSeek-V41-tiny-4L-4E-vllm TRAIN_DATA=/data/gsm8k/train.parquet LOG_DIR=/output/deepseek_v41/cp
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 GLOBAL_PROMPTS=8 STEPS=2 DEEPSEEK_V41_RUNTIME=compat
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+CP=2 PREFLIGHT_ONLY=1 bash "$RUN" 4 1 8 1
+CP=1 bash "$RUN" 8 1 8 1
+CP=2 bash "$RUN" 4 1 8 1
+CP=4 bash "$RUN" 2 1 8 1
+```
+
+启动器按训练 DP 计算本地提示数和响应批量，保持 `micro_batch_size=1`。预检只检查配置和资源。
+两步训练可检查启动和反向传播流程。验证数值一致性还需固定输入、模型权重和训练目标，比较有效 token 的 LogProb 与梯度。
 
 ### 本地单元测试
 
@@ -79,7 +97,7 @@ grep -hE 'completed |reload=0->1|rollout_log_probs_diff_mean|Failed to load weig
 
 ### 4L4E 八卡并行配置
 
-八卡时先分别选择两端的 TP，再用 `DP = 8 / TP` 算出各自的 DP。下表每个单元格都给出了完整的四个参数。
+下表使用 CP=1。八卡时先分别选择两端的 TP，再用 `DP = 8 / TP` 算出各自的 DP。下表每个单元格都给出了完整的四个参数。
 
 | 训练 DP | 训练 TP | 默认训练 EP | 推理 DP8、TP1 | 推理 DP4、TP2 |
 | ---: | ---: | ---: | :--- | :--- |

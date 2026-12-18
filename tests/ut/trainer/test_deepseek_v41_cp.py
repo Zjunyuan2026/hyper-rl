@@ -1,0 +1,141 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""CPU checks for the DS4.1 Actor boundary using HP's actual sharder and packed runtime."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from hyper_rl.algorithm import build_algorithm
+from hyper_rl.config.loader import load_config
+from hyper_rl.config.validate import validate_config
+from hyper_rl.workers.actor import Actor
+from hyper_rl.workers.engine.model import _prepare_role_model
+from tests.support.repo_paths import repo_root
+
+
+@pytest.mark.parametrize("size", [2, 4])
+def test_training_cp_recipe(tmp_path: Path, size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep all eight native rollout replicas while changing the training mesh."""
+    path = repo_root(__file__) / "examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
+    config = load_config(str(path), [f"--train.accelerator.dp_shard={8 // size}", f"--train.accelerator.cp={size}"])
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "n_routed_experts": 4,
+        "num_hidden_layers": 4, "num_experts_per_tok": 2,
+    }), encoding="utf-8")
+    config["model"].update(weights_path=str(tmp_path), tokenizer_path=str(tmp_path))
+    for split in ("train", "test"):
+        dataset = tmp_path / f"{split}.parquet"
+        dataset.touch()
+        config["data"][f"{split}_path"] = str(dataset)
+    config["rollout"]["vllm"]["model_path"] = str(tmp_path)
+    algorithm = build_algorithm(config["algorithm"])
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: SimpleNamespace(type="npu"))
+    validate_config(config, algorithm)
+    assert config["rollout"]["vllm"].get("context_parallel_size", 1) == 1
+    config["rollout"]["vllm"]["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="Inference PCP"):
+        validate_config(config, algorithm)
+    config["rollout"]["vllm"]["context_parallel_size"] = 1
+    config["train"]["micro_batch_size"] = 2
+    with pytest.raises(ValueError, match="micro_batch_size=1"):
+        validate_config(config, algorithm)
+
+
+class _TinyModel(torch.nn.Module):
+    """Use a deterministic token head to isolate coordinate and gradient errors."""
+
+    def __init__(self, mesh):
+        super().__init__()
+        self.config = SimpleNamespace(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"])
+        attention = SimpleNamespace(cp_context=SimpleNamespace(mesh=mesh))
+        self.model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attention)])
+        self.weight = torch.nn.Parameter(torch.arange(100).reshape(10, 10).float().sin())
+        self.inputs = {}
+
+    def forward(self, input_ids, **kwargs):
+        self.inputs = kwargs
+        return {"logits": self.weight[input_ids]}
+
+
+def _role(size, rank, *, bound=True):
+    mesh = SimpleNamespace(size=lambda: size, get_local_rank=lambda: rank, get_group=lambda: "cp")
+    model = _TinyModel(mesh if bound else None)
+    setup = SimpleNamespace(mesh_context=SimpleNamespace(cp_size=size, tp_size=1, ep_size=1, sequence_parallel=False))
+    _prepare_role_model(model, setup, "dense", 0)
+    return model
+
+
+@pytest.mark.parametrize("size", [2, 4])
+@pytest.mark.parametrize("valid", [3, 7])
+def test_cp_matches_dense_targets_and_gradients(size: int, valid: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Include cross-shard labels, alignment padding and completely masked ranks."""
+    ids = torch.arange(1, 8).unsqueeze(0)
+    mask = ids <= valid
+    ids = ids.masked_fill(~mask, 0)
+    baseline = _role(1, 0)
+    logits = baseline(input_ids=ids, attention_mask=mask)["logits"]
+    expected = logits[:, :-1].log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
+    targets = mask[:, 1:]
+    (expected * targets).sum().backward()
+    parts = []
+    gradients = []
+    width = 8 // size
+    for rank in range(size):
+        model = _role(size, rank)
+        actor = SimpleNamespace(actor_model=model)
+        local = Actor.sequence_log_probs(actor, ids, mask, cp_local=True)
+        weights = Actor._local_targets(actor, targets)
+        (local * weights).sum().backward()
+        gradients.append(model.weight.grad)
+        parts.append(local.detach())
+        packed = model.inputs["packed_seq_params"]
+        assert (packed.local_query_start, packed.local_query_length, packed.global_sequence_length) == (
+            rank * width, width, 8)
+        assert packed.document_boundaries() == (0, 8)
+        positions = torch.arange(rank * width, (rank + 1) * width).unsqueeze(0)
+        torch.testing.assert_close(model.inputs["position_ids"], positions)
+        torch.testing.assert_close(model.inputs["router_token_mask"], positions < valid)
+    torch.testing.assert_close(torch.cat(parts, 1)[:, :targets.shape[1]][targets], expected[targets])
+    torch.testing.assert_close(sum(gradients), baseline.weight.grad)
+
+    def gather(outputs, local, group):
+        assert group == "cp"
+        torch.testing.assert_close(local, parts[0])
+        for output, part in zip(outputs, parts, strict=True):
+            output.copy_(part)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    with torch.no_grad():
+        restored = Actor.sequence_log_probs(SimpleNamespace(actor_model=_role(size, 0)), ids, mask)
+    assert restored.shape == expected.shape
+    torch.testing.assert_close(restored[targets], expected[targets])
+
+
+def test_cp_rejects_missing_attention_mesh() -> None:
+    """Never silently use CP1 attention for sharded queries."""
+    with pytest.raises(ValueError, match="CSA2"):
+        _role(2, 0, bound=False)
+
+
+@pytest.mark.parametrize("mask", [[[0, 1]], [[0, 0]], [[1, 1], [1, 0]]])
+def test_cp_rejects_unsupported_inputs(mask: list[list[int]]) -> None:
+    """Only a single right-padded document is supported."""
+    actor = SimpleNamespace(actor_model=_role(2, 0))
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 CP"):
+        Actor.sequence_log_probs(actor, torch.ones_like(torch.tensor(mask)), torch.tensor(mask), cp_local=True)

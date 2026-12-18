@@ -19,8 +19,26 @@ python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py \
 For A3, use Python 3.12, CANN 9.2.1, vLLM and vLLM-Ascend 0.30.0, the pinned Hyper-Parallel wheel and training dependencies.
 Choose the block matching your devices. Replace the absolute paths with a matching pair of HF and vLLM checkpoints
 including tokenizers, a GSM8K parquet file and a fresh writable log directory supporting symlinks.
-Arguments are **trainer DP, trainer TP, rollout DP, rollout TP**. Both DP × TP products equal the visible device count.
+Arguments are **trainer DP, trainer TP, rollout DP, rollout TP**. Trainer DP × TP × CP and rollout DP × TP must each equal the visible device count.
 The two roles take turns on the same devices. EP shares the trainer devices.
+
+### Training CP on eight devices
+
+Set the model, data, device and log variables in the 4L4E example below. Use the same launcher with
+`CP` set per command (default 1). Keep the native rollout at DP8/TP1. Run one command at a time.
+
+```bash
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+CP=2 PREFLIGHT_ONLY=1 bash "$RUN" 4 1 8 1
+CP=1 STEPS=2 bash "$RUN" 8 1 8 1
+CP=2 STEPS=2 bash "$RUN" 4 1 8 1
+CP=4 STEPS=2 bash "$RUN" 2 1 8 1
+```
+
+The launcher scales local prompts and responses with trainer DP and keeps one document per forward.
+These smoke runs exercise the training path. Numerical comparisons require identical weights, tokens and targets.
+
+### DP and TP regression runs
 
 Each block runs preflight, unchanged-policy reload, three synthetic-reward steps and three GSM8K steps in sequence.
 Preflight checks files and configuration only. A failed command stops the sequence.

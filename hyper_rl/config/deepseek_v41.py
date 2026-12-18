@@ -81,9 +81,12 @@ def _validate_mesh(train: Mapping[str, Any], vllm: Mapping[str, Any], environmen
         raise ValueError("DeepSeek-V4.1 requires micro_batch_size=1 and loss_parallel=false")
     if tp > 1 and ep == 1:
         raise ValueError("DeepSeek-V4.1 fused gate/up requires ep>1 for TP with the native expert plan")
-    world = mesh["dp_shard"] * tp
-    if any(mesh.get(axis, 1) != 1 for axis in ("cp", "pp", "dp_replicate")):
-        raise ValueError("DeepSeek-V4.1 packed GRPO requires CP=PP=dp_replicate=1")
+    cp = mesh.get("cp", 1)
+    if not _is_integer(cp) or cp not in (1, 2, 4):
+        raise ValueError("DeepSeek-V4.1 requires CP=1, 2 or 4")
+    world = mesh["dp_shard"] * tp * cp
+    if any(mesh.get(axis, 1) != 1 for axis in ("pp", "dp_replicate")):
+        raise ValueError("DeepSeek-V4.1 packed GRPO requires PP=dp_replicate=1")
     resolve_vllm_rollout_topology(vllm, {**environment, "LOCAL_WORLD_SIZE": str(world)})
     if ep == 1 and mesh.get("edp_shard", 1) != 1:
         raise ValueError("edp_shard > 1 requires ep > 1")
