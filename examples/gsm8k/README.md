@@ -38,6 +38,23 @@ CP=4 STEPS=2 bash "$RUN" 2 1 8 1
 The launcher scales local prompts and responses with trainer DP and keeps one document per forward.
 These smoke runs exercise the training path. Numerical comparisons require identical weights, tokens and targets.
 
+### Fixed-input CP comparison
+
+Use the same model, dataset, device and output paths as the 4L4E run. From the repository root run
+
+```bash
+MODE=cp_consistency CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+```
+
+The launcher runs CP1, CP2 and CP4 sequentially, starting each from the same checkpoint for one Actor update.
+The usual preflight still runs. No rollout server is started. CP1 saves 32 synthetic sequences and fixed targets.
+The reference uses CP1 scores and the old scores subtract 0.03 times the centered, normalized advantages.
+Allow disk space for initial parameters, gradients, updates and mismatches. See `summary.json` in the printed
+report directory and `cp*/parameters/comparison.json` for individual tensors. Initial weights must match exactly.
+Diagnostic gates use mean/max absolute LogProb errors of 0.01/0.2, loss tolerances of 2% or 1e-4, and about 2%
+global relative L2 for gradients and updates. Per-parameter gradients also use 2% L2 and 5% peak limits with a
+1e-7 floor. Per-parameter update errors are diagnostic. A failed numerical comparison returns nonzero after CP4.
+
 ### DP and TP regression runs
 
 Each block runs preflight, unchanged-policy reload, three synthetic-reward steps and three GSM8K steps in sequence.
