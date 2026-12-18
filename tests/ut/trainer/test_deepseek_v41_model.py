@@ -23,6 +23,14 @@ import torch
 from examples.gsm8k.scripts import prepare_deepseek_v41_model as builder
 
 
+def test_offline_source():
+    """The default source in a fresh clone contains the full text topology and tokenizer."""
+    source = builder._source(builder._DEFAULT_SOURCE)
+    assert source["text_config"]["candidate_source_layer_id"] == 20
+    assert (builder._DEFAULT_SOURCE / "LICENSE").is_file()
+    assert (builder._DEFAULT_SOURCE / "chat_template.jinja").is_file()
+
+
 @pytest.mark.parametrize("divisor", [4, 8])
 def test_native_config(divisor):
     """The text backbone keeps all attention roles, without MTP or quantized metadata."""

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
+from dataclasses import replace
 from functools import partial, wraps
 from typing import Any
 
@@ -34,6 +36,43 @@ def bind_context_parallel(model: torch.nn.Module, mesh: Any) -> None:
     model.unified_cp_mesh = cp_mesh
     model.unified_sequence_multiple = mesh.cp_size * (mesh.tp_size if mesh.sequence_parallel or mesh.ep_size > 1 else 1)
     model.rl_prepare_cp_batch = partial(_prepare_cp_batch, DeepseekV41Runtime(include_image_sequence_start=False))
+    indexers = (getattr(layer.self_attn, "indexer", None) for layer in model.model.layers)
+    active = tuple(dict.fromkeys(module for module in indexers if getattr(module, "loss_coeff", 0)))
+    if active:
+        model.rl_aux_loss_scope = partial(_indexer_loss_scope, active, cp_mesh.get_local_rank())
+
+
+@contextmanager
+def _indexer_loss_scope(indexers, rank, attention_mask):
+    """Match the compact CP1 Indexer KL on each right-padded Actor micro-batch."""
+    valid = int(attention_mask.bool().sum().item())
+    if attention_mask.shape[0] != 1 or valid == 0:
+        raise ValueError("DeepSeek-V4.1 Indexer requires one nonempty document")
+
+    def align(module, args, output, *, coefficient):
+        # HP divides by local query count and injects KL independently of
+        # Actor loss scaling. The sum over CP owners needs one document mean.
+        indices = output.topk_indices
+        width = indices.shape[1]
+        module.loss_coeff = coefficient * width / valid
+        keep = max(0, valid - rank * width)
+        if keep >= width:
+            return output
+        # HP treats rows with no selected keys as zero KL, including dK.
+        # Leave valid queries and the shared KV bank untouched.
+        masked = indices.clone()
+        masked[:, keep:] = -1
+        return replace(output, topk_indices=masked)
+
+    # Keep hooks installed for activation recomputation, then restore the
+    # original model even when the micro-batch fails before backward.
+    with ExitStack() as stack:
+        for module in indexers:
+            coefficient = module.loss_coeff
+            stack.callback(setattr, module, "loss_coeff", coefficient)
+            handle = module.register_forward_hook(partial(align, coefficient=coefficient))
+            stack.callback(handle.remove)
+        yield
 
 
 def _prepare_cp_batch(runtime: Any, batch: dict[str, torch.Tensor], mask: torch.Tensor,

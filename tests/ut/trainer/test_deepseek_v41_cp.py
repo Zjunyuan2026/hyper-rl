@@ -14,6 +14,7 @@
 # ============================================================================
 """CPU checks for the DS4.1 Actor boundary using HP's actual sharder and packed runtime."""
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,10 +22,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import CSA2IndexerOutput
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer_kl_loss import (
+    shared_compressed_indexer_kl_loss,
+)
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.loader import load_config
 from hyper_rl.config.validate import validate_config
 from hyper_rl.workers.actor import Actor
+from hyper_rl.workers.adapters.deepseek_v41 import bind_context_parallel
 from hyper_rl.workers.engine.model import _prepare_role_model
 from tests.support.repo_paths import repo_root
 
@@ -131,6 +138,51 @@ def test_cp_rejects_missing_attention_mesh() -> None:
     """Never silently use CP1 attention for sharded queries."""
     with pytest.raises(ValueError, match="CSA2"):
         _role(2, 0, bound=False)
+
+
+@pytest.mark.parametrize("size", [2, 4])
+@pytest.mark.parametrize("valid", [5, 15, 16])
+def test_indexer_kl_global_mean(size, valid):
+    """Use HP KL and its real backward injection, including padding-only owners."""
+    gen = torch.Generator().manual_seed(31)
+    query = torch.randn(1, 16, 2, 4, generator=gen, requires_grad=True)
+    key = torch.randn(1, 3, 4, generator=gen, requires_grad=True)
+    weights = torch.randn(1, 16, 2, generator=gen, requires_grad=True)
+    teacher = torch.randn(1, 2, 16, 4, generator=gen)
+    bank = torch.randn(1, 3, 4, generator=gen)
+    choices = torch.arange(3).expand(1, 16, 3).clone()
+    choices.masked_fill_(choices > torch.arange(16).view(1, 16, 1), -1)
+    mask = torch.arange(16).unsqueeze(0) < valid
+
+    def run(degree, width, corrected):
+        gradients = []
+        for rank in range(degree):
+            model = _role(degree, rank)
+            indexer = torch.nn.Identity()
+            indexer.loss_coeff = .001
+            model.model.layers[0].self_attn.indexer = indexer
+            scope = nullcontext()
+            if corrected:
+                bind_context_parallel(model, SimpleNamespace(cp_size=degree, tp_size=1,
+                                                             sequence_parallel=False, ep_size=1))
+                scope = model.rl_aux_loss_scope(mask)
+            rows = slice(rank * width, (rank + 1) * width)
+            with scope:
+                out = indexer(CSA2IndexerOutput(choices[:, rows], key, None, query[:, rows], weights[:, rows]))
+                kl = shared_compressed_indexer_kl_loss(
+                    out.index_query, key, out.merge_weight, teacher[:, :, rows], bank,
+                    out.topk_indices, torch.zeros(2), attention_scale=.5, loss_coeff=indexer.loss_coeff)
+                # A zero main loss still receives the independent auxiliary gradient.
+                loss = aux_loss_auto_scale(torch.ones(()), kl) * 0
+                gradients.append(torch.autograd.grad(loss, (query, key, weights)))
+            assert indexer.loss_coeff == .001
+        return torch.cat([sum(parts).flatten() for parts in zip(*gradients)])
+
+    expected = run(1, valid, False)
+    assert expected.norm() > 0
+    if valid == 16:
+        torch.testing.assert_close(run(size, 16 // size, False), expected * size, atol=1e-9, rtol=1e-5)
+    torch.testing.assert_close(run(size, 16 // size, True), expected, atol=1e-9, rtol=1e-5)
 
 
 @pytest.mark.parametrize("mask", [[[0, 1]], [[0, 0]], [[1, 1], [1, 0]]])
