@@ -84,14 +84,27 @@ CP2 和 CP4 直接重放上述数据。该测试用于定位训练侧数值偏�
 
 Indexer 的 KL 辅助损失独立注入梯度，HP 默认对本地查询取均值。训练 CP 适配将系数乘以本地查询长度与整条有效序列长度之比，并排除右侧填充查询，使各分片梯度之和与 CP1 使用相同分母。此修正只应用于启用了 Indexer KL 的训练微批次。
 
-先使用原来的 385 长度重跑。再比较同为 384 长度的两组输入，第二组去除全部右侧填充，用于排查边界影响。两组有效 token 数不同，分别与各自的 CP1 比较。
+默认的 385 变长用例与 384 等长用例使用不同的有效输入，不能直接用两次结果的差值判断填充的影响。用下面的命令在每个 CP 配置内做配对对照。它只用训练引擎，不涉及训推一致性。
 
 ```bash
-MODE=cp_consistency CP_SEQUENCE_LENGTH=384 CP_NO_PADDING=0 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-MODE=cp_consistency CP_SEQUENCE_LENGTH=384 CP_NO_PADDING=1 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+MODE=cp_consistency CP_SEQUENCE_LENGTH=384 CP_NO_PADDING=1 CP_COMPARE_PADDING=1 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
 ```
 
+每组先运行 384 个有效 token，再在末尾追加 4 个被屏蔽的位置，仅多做一次无梯度前向。CP1 会移除填充，CP2/4 会保留尾部，分片边界也随之改变。只有原始输入参与单步更新。为限制逐层记录的开销，配对模式限 4 层以内、原长不超过 512 且为 4 的倍数。
+
+各组 `padding.json` 的 `padding` 给出有效回答位置的 LogProb 误差。`row`、`query`、`target` 表示最大误差的样本、预测位置、目标位置，均从 0 开始。`padded_vs_unpadded` 对比同一组加填充前后，CP2/4 的 `vs_cp1` 对比未填充输入与 CP1。逐层检查 Engram 哈希编号、注意力输出、MoE 专家集合和 MLP 输出。若有效位置的哈希编号变化，优先检查跨分片上下文。专家集合变化还需排查分数接近时的排序差异。配对结果单独报告，不参与原有验收判定。
+
 CP2/4 的 `summary.json` 中，`gradient_diagnostics.indexer.norm_ratio` 表示该模块梯度范数与 CP1 之比，配合 `cosine` 区分倍数偏移与方向差异。`sign_flips` 统计双侧非零、符号相反的元素，`flips_ref_ge_1e_5` 仅计参考梯度绝对值至少为 1e-5 的翻转。统计覆盖所有被比较的梯度，包含通过的张量。以上字段仅用于诊断，不改变验收标准。
+
+### 单独检查训推差异
+
+`reward_fixture` 保留真实采样，使用固定奖励。训练更新前，Actor 在同一批采样结果上重算 LogProb，只比较有效回答 token。已有日志可直接在对应的 `LOG_DIR` 下查看，无需重新训练。
+
+```bash
+grep -H 'hyper_rl.utils.monitoring | step=' "$LOG_DIR"/reward_fixture_*.log | grep -oE '^.*\.log:.*step=[0-9]+ \||((training/(log_probs_valid_tokens|rollout_log_probs_diff_(mean|max|std)|rollout_actor_log_probs_pearson_corr)|weight_sync/streaming_(acked_buckets|bucket_count))=[^, ]+)'
+```
+
+先核对有效 token 数和权重同步确认桶数，再看平均绝对差、最大绝对差和相关系数，尤其关注首次权重更新后的下一步。各 CP 配置独立采样，跨运行的均值仅供观察趋势。固定输入的 CP 验收阈值不适用于判定训推一致性。
 
 ### 本地单元测试
 

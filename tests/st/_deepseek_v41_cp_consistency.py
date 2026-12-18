@@ -15,6 +15,9 @@
 """One deterministic GRPO update per DS4.1 mesh, without a rollout engine."""
 from __future__ import annotations
 
+from contextlib import ExitStack
+from dataclasses import replace
+from functools import partial
 import json
 import math
 import os
@@ -91,7 +94,94 @@ def _gather(local, resources):
     return torch.cat(parts).cpu()
 
 
-def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=False):
+def _pad_batch(batch, extra=4):
+    """Append only masked positions, keeping all valid IDs and shifted targets fixed."""
+    changes = {}
+    for key in ("sequences", "attention_mask", "action_mask", "advantages", "old_log_probs", "reference_log_probs"):
+        value = getattr(batch, key)
+        if value is not None:
+            changes[key] = torch.nn.functional.pad(value, (0, extra))
+    return replace(batch, **changes)
+
+
+def _traced_forward(resources, batch, length):
+    """Record logical tokens from the actual Actor path, restoring CP then DP order."""
+    actor = resources.actor
+    model = actor.actor_model
+    mesh = getattr(model, "unified_cp_mesh", None)
+    recorded = {}
+
+    def capture(module, inputs, output, *, name):
+        if name.endswith(".hash"):
+            value = inputs[0]
+        elif name.endswith(".experts"):
+            value = output[2]
+        else:
+            value = output[0] if isinstance(output, tuple) else output
+        # HP's router flattens the batch and query dimensions. Micro-batch size is one.
+        value = value.detach().reshape(1, value.shape[-2], -1)
+        recorded[name].append(value.clone())
+
+    with ExitStack() as stack:
+        for i, layer in enumerate(model.model.layers):
+            modules = {"attention": layer.self_attn, "experts": layer.mlp.gate, "mlp": layer.mlp}
+            if hasattr(layer, "engram"):
+                modules["hash"] = layer.engram.embed
+            for key, module in modules.items():
+                name = f"{i}.{key}"
+                recorded[name] = []
+                handle = module.register_forward_hook(partial(capture, name=name))
+                stack.callback(handle.remove)
+        current = _gather(actor.compute_log_probs(batch), resources)
+
+    trace = {}
+    for name, rows in recorded.items():
+        if len(rows) != batch.sequences.shape[0]:
+            raise RuntimeError(f"Missing single-document forward calls for {name}")
+        local = torch.cat(rows)
+        rows.clear()
+        if mesh is not None:
+            parts = [torch.empty_like(local) for _ in range(mesh.size())]
+            dist.all_gather(parts, local.contiguous(), group=mesh.get_group())
+            local = torch.cat(parts, dim=1)
+        # CP1 already removed the tail. CP ranks must be joined before trimming.
+        full = _gather(local[:, :length].contiguous(), resources)
+        # Compare expert sets on CPU. Hash slot order, in contrast, is significant.
+        trace[name] = full.sort(dim=-1).values if name.endswith(".experts") else full
+    return current, trace
+
+
+def _positions(delta, valid):
+    """Report zero-based query and predicted-token positions for the worst valid value."""
+    row, query = divmod(int(delta.masked_fill(~valid, -1).argmax()), delta.shape[1])
+    values = delta[valid]
+    return {"row": row, "query": query, "target": query + 1, "max_abs": float(values.max()),
+            "mae": float(values.mean()), "over_0_2": int((values > .2).sum()),
+            "passed": bool(values.mean() <= .01 and values.max() <= .2)}
+
+
+def _compare_trace(actual, reference, worst):
+    """Localize changed hidden rows, Engram lookups and TopK expert sets."""
+    result = {}
+    for name, expected in reference.items():
+        value = actual[name]
+        if value.shape != expected.shape:
+            raise ValueError(f"Unexpected token layout for {name}: {value.shape} vs {expected.shape}")
+        changed = (value != expected).any(dim=-1)
+        row, query = worst["row"], worst["query"]
+        stats = {"changed_tokens": int(changed.sum()), "changed_at_worst_query": bool(changed[row, query])}
+        if changed.any():
+            stats["first_row_query"] = changed.nonzero()[0].tolist()
+        if value.is_floating_point():
+            difference = (value.float() - expected.float()).abs()
+            stats.update(max_abs=float(difference.max()), worst_query_abs=float(difference[row, query].max()))
+        else:
+            stats.update(actual_at_query=value[row, query].tolist(), reference_at_query=expected[row, query].tolist())
+        result[name] = stats
+    return result
+
+
+def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=False, compare_padding=False):
     source = baseline / "experience.pt"
     first = folder == baseline
     data = (_fixture(prompts, length, uniform=uniform) if first
@@ -99,7 +189,11 @@ def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=Fa
     expected = data.pop("log_probs", None)
     dims = resources.parallel_dims
     batch = _experience(data, dims.dp_size, dims.dp_rank, resources.device)
-    current = _gather(resources.actor.compute_log_probs(batch), resources)
+    if compare_padding:
+        current, trace = _traced_forward(resources, batch, length)
+        padded, padded_trace = _traced_forward(resources, _pad_batch(batch), length)
+    else:
+        current = _gather(resources.actor.compute_log_probs(batch), resources)
     if first:
         expected = current
         # A small fixed offset avoids a trivially zero policy loss with centered advantages.
@@ -109,11 +203,21 @@ def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=Fa
             torch.save(dict(data, log_probs=current), source)
         batch = _experience(data, dims.dp_size, dims.dp_rank, resources.device)
     valid = data["action_mask"][:, 1:].bool()
-    delta = (current[valid] - expected[valid]).abs()
-    forward = {"mae": delta.mean().item(), "max_abs": delta.max().item(), "tokens": int(valid.sum()),
-               "passed": bool(delta.mean() <= .01 and delta.max() <= .2)}
+    forward = _positions((current - expected).abs(), valid)
+    forward["tokens"] = int(valid.sum())
     if dist.get_rank() == 0:
         torch.save(current, folder / "log_probs.pt")
+        if compare_padding:
+            tail = _positions((padded[:, :length - 1] - current).abs(), valid)
+            details = {"padding": tail, "padded_vs_unpadded": _compare_trace(padded_trace, trace, tail)}
+            if first:
+                torch.save(trace, baseline / "trace.pt")
+            else:
+                base = torch.load(baseline / "trace.pt", map_location="cpu", weights_only=True)
+                details["vs_cp1"] = _compare_trace(trace, base, forward)
+            (folder / "padding.json").write_text(json.dumps(details, indent=2), encoding="utf-8")
+            torch.save(padded, folder / "padded_log_probs.pt")
+            forward["padding"] = tail
     return batch, forward
 
 
@@ -225,14 +329,22 @@ def main() -> None:
     uniform = os.environ.get("CP_NO_PADDING", "0")
     if uniform not in ("0", "1") or (uniform == "1" and length % 4):
         raise ValueError("CP_NO_PADDING must be 0 or 1 and requires a multiple of 4 when enabled")
-    limit = checkpoint_text(config["model"]["weights_path"])["max_position_embeddings"]
+    paired = os.environ.get("CP_COMPARE_PADDING", "0")
+    if paired not in ("0", "1"):
+        raise ValueError("CP_COMPARE_PADDING must be 0 or 1")
+    compare_padding = paired == "1"
+    spec = checkpoint_text(config["model"]["weights_path"])
+    if compare_padding and (uniform != "1" or spec["num_hidden_layers"] > 4 or length > 512):
+        raise ValueError("CP_COMPARE_PADDING requires CP_NO_PADDING=1 and a short (<=512) model test (<=4 layers)")
+    limit = spec["max_position_embeddings"] - (4 if compare_padding else 0)
     if not 257 <= length <= limit:
         raise ValueError(f"Expected 257 <= CP_SEQUENCE_LENGTH <= {limit}, got {length}")
     resources = _ActorOnly(config)
     try:
         comparison = _Comparison(resources.actor.actor_model, folder, None if cp == 1 else base, resources.device)
         comparison.initial()
-        batch, forward = _fixed_batch(resources, prompts, folder, base, length, uniform=uniform == "1")
+        batch, forward = _fixed_batch(resources, prompts, folder, base, length, uniform=uniform == "1",
+                                      compare_padding=compare_padding)
         with comparison.observe():
             metrics = resources.actor.update(batch)
         comparison.finish()
