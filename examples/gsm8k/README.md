@@ -8,6 +8,13 @@ Use the paired native and unified runs to compare GSM8K reward, step time and ro
 
 ## DeepSeek V4.1 single-node tests
 
+For the [40-layer Flash model builder and 16-device commands](README.zh.md#40-层-flash-缩放模型与单机-16-卡验证),
+use the official Flash config and tokenizer. Run
+`python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --source "$SOURCE" --divisor 8`
+for a meta-device parameter count. Add `--output "$PAIR"` to export random, paired HF and vLLM text checkpoints.
+Divisor 4 keeps eight index heads for TP8. Divisor 8 keeps four for TP4.
+Set `CP_SEQUENCE_LENGTH=4097` in `MODE=cp_consistency` for long synthetic inputs. The default remains 385.
+
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 
