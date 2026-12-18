@@ -15,7 +15,7 @@
 """One deterministic GRPO update per DS4.1 mesh, without a rollout engine."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from functools import partial
 import json
@@ -32,6 +32,7 @@ from hyper_rl.config.loader import load_config
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.trainer.build import _TrainerBuilder
 from tests.st._context_parallel_gradients import ParameterGradientComparison, _errors
+from tests.st._deepseek_v41_engram_probe import EngramProbe, ProbeTarget, probe_report
 from tests.st._deepseek_v41_route_replay import TrainingRoutes, capture_cp1
 
 
@@ -240,6 +241,9 @@ def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=Fa
 class _Comparison(ParameterGradientComparison):
     """Record all differences before deciding whether the numerical checks passed."""
 
+    probe_parameter = None
+    probe_gradient = None
+
     def _compare_gradient(self, index, value, expected):
         result = super()._compare_gradient(index, value, expected)
         # Include passing tensors too. Bound scratch memory for large embeddings.
@@ -262,6 +266,8 @@ class _Comparison(ParameterGradientComparison):
             }, indent=2), encoding="utf-8")
 
     def _evaluate(self, index, phase, value):
+        if phase == "gradient" and self.parameters[index][0] == self.probe_parameter:
+            self.probe_gradient = value.detach().cpu().clone()
         if phase != "updated":
             return super()._evaluate(index, phase, value)
         # Compare actual updates. Relative error on the final weights can hide a skipped step.
@@ -353,8 +359,12 @@ def _route_summary(cases):
 def main() -> None:
     """Run a single mesh and publish the aggregate verdict after the last control."""
     config_path, output, run = sys.argv[1:]
-    control = os.environ.get("CP_ROUTE_REPLAY", "0") == "1"
+    coordinates = os.environ.get("CP_ENGRAM_PROBE")
+    target = ProbeTarget.parse(coordinates) if coordinates else None
+    control = target is not None or os.environ.get("CP_ROUTE_REPLAY", "0") == "1"
     runs = ("1", "2", "4") + (("2_replay", "4_replay") if control else ())
+    if target is not None:
+        runs = ("1", "2_replay", "4_replay")
     if run not in runs:
         raise ValueError(f"Unexpected CP case {run}, expected one of {runs}")
     cp = int(run.split("_")[0])
@@ -387,16 +397,27 @@ def main() -> None:
         comparison.initial()
         batch, forward = _fixed_batch(resources, prompts, folder, base, length, uniform=uniform == "1",
                                       compare_padding=compare_padding, routes=routes)
-        with comparison.observe():
+        probe = EngramProbe(target, resources, batch, cp) if target is not None else None
+        if probe is not None:
+            comparison.probe_parameter = target.parameter
+        with comparison.observe(), (probe.observe() if probe else nullcontext()):
             metrics = resources.actor.update(batch)
         comparison.finish()
         route_stats = routes.report(resources.device) if routes is not None else None
+        sample = probe.collect() if probe is not None else None
         if dist.get_rank() == 0:
             reference = None if cp == 1 else json.loads((base / "summary.json").read_text())
             report = _report(metrics, forward, comparison.rows, reference)
             report.update(cp=cp, dp=resources.parallel_dims.dp_size, sequence_length=length, no_padding=uniform == "1")
             if control:
                 report["routes"] = route_stats or {"mode": "native"}
+            if probe is not None:
+                if comparison.probe_gradient is None:
+                    raise RuntimeError(f"Missing synchronized gradient for {target.parameter}")
+                ref = None if cp == 1 else torch.load(base / "engram.pt", map_location="cpu", weights_only=True)
+                report["engram"] = probe_report(target, sample, comparison.probe_gradient, ref,
+                                                report["gradient_diagnostics"].get("all"))
+                torch.save({"sample": sample, "gradient": comparison.probe_gradient}, folder / "engram.pt")
             (folder / "summary.json").write_text(json.dumps(report, indent=2))
             print(f"[CP consistency] {report}", flush=True)
         dist.barrier()
@@ -404,7 +425,11 @@ def main() -> None:
             cases = [json.loads((root / f"cp{n}/summary.json").read_text()) for n in runs]
             if dist.get_rank() == 0:
                 (root / "summary.json").write_text(json.dumps(cases, indent=2))
-                if control:
+                if target is not None:
+                    summary = {f"cp{case['cp']}": case["engram"] for case in cases}
+                    (root / "engram_comparison.json").write_text(json.dumps(summary, indent=2))
+                    print(f"[CP Engram probe] {summary}", flush=True)
+                elif control:
                     summary = _route_summary(cases)
                     (root / "route_comparison.json").write_text(json.dumps(summary, indent=2))
                     print(f"[CP route comparison] {summary}", flush=True)

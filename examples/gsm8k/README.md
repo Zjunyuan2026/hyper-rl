@@ -39,6 +39,23 @@ native and replay errors in `route_comparison.json`. The replay field `overridde
 token-layer expert sets replaced during scoring. Any tolerance failure still yields a nonzero exit
 after all five reports are written. Missing or inconsistent route coverage stops the test early.
 
+To inspect a single Engram gate during training, set `CP_ENGRAM_PROBE=layer,hc,row,position`.
+All indices are zero-based. The row is global and the position indexes the unshifted input.
+
+```bash
+MODE=cp_consistency CP_ENGRAM_PROBE=3,3,19,229 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+```
+
+This runs only CP1 capture and CP2/4 replay with the same thresholds. The local input shard must
+uniquely identify the row within its DP batch. The probe retains the graph that received gradients
+across checkpoint recomputation. See `engram_comparison.json` for observed gate values, gradients
+and the local slope (`dot_grad / gate_grad` when defined). Each case saves tensors in `engram.pt`.
+For the chosen HC stream, the probe estimates a token's WKV gradient from the outer product of
+its Key gradient (divided by DP×CP for HP averaging) and the projection input. Subtracting its
+difference from CP1 gives the residual at HC, Key, WKV and global gradient scope.
+`removed_energy_fraction` is the signed fractional decrease in squared error, including cross terms.
+Rounding can affect this estimate. It does not measure the effect of removing a token from training.
+
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 

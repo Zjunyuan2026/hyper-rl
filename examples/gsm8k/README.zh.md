@@ -110,6 +110,22 @@ CP1 记录每个输入位置的专家编号及顺序，保存到 `cp1/routes.pt`
 
 查看本次报告目录下的 `route_comparison.json` 或日志中的 `[CP route comparison]`。分别比较同一 CP 度下 `native` 和 `replay` 的 LogProb、梯度、更新量误差。`overridden_sets` 统计回放前向中实际替换的 token 与层的组合数，忽略专家顺序。前层已回放，因此该计数可能与独立原生运行不同。若回放显著降低偏差，说明专家选择变化放大了误差，仍需单独评估剩余偏差。任一组超差都会在五组报告写完后返回非零状态。原生组验收结果独立保留。
 
+### 定点检查 Engram 门控和反向梯度
+
+若已通过逐参数报告定位到某层的 Engram，可设置 `CP_ENGRAM_PROBE=层号,HC编号,全局样本行,输入位置`。四个编号都从 0 开始，输入位置不做 next-token 偏移。使用现有模型环境，在仓库根目录运行以下示例。
+
+```bash
+MODE=cp_consistency CP_ENGRAM_PROBE=3,3,19,229 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+```
+
+脚本只跑 CP1 原生记录、CP2 回放、CP4 回放，沿用路由对照的输入约束及验收阈值。目标位置所在的局部序列应当能唯一识别该 DP 分片内的样本。诊断仅观察训练步骤，遇到重算时保留实际收到反向梯度的记录。若缺少记录或匹配多次，测试会报错。
+
+日志中的 `[CP Engram probe]` 和本轮目录的 `engram_comparison.json` 汇总三组结果。即使最终精度断言失败，也可查看已写出的报告。每组的 `engram.pt` 保存所选位置的隐藏状态、投影输入、Key、门控中间值和梯度，以及同步后裁剪前的 WKV 参数梯度。
+
+- 先核对 `token_id`、`hash`，再比较实际的 `dot`、`clamp`、`signed_root`、`gate`。当 `gate_grad` 非零时，`gate_slope` 为 `dot_grad / gate_grad`。对照 `key_grad_norm` 和 `hidden_max_abs` 判断小的前向差异是否伴随梯度放大。
+- 将所选 HC 的 Key 输出梯度除以 DP×CP，按 HP 梯度平均口径与实际 WKV 输入做外积。用该位置相对 CP1 的外积差估计其影响。对每个范围（`hc`、`key`、`wkv`、`all_gradients`），`removed_energy_fraction` 等于从梯度差中减去该项前后的平方范数降幅。负值表示存在抵消，总差为零时返回 null。该估计受低精度乘加和归约舍入影响。
+- `all_gradients.residual_relative_l2` 使用原 CP1 全局梯度范数作分母。它描述梯度差的算术分解，不能预测删除该 token 后重新训练的效果或 AdamW 更新偏差。
+
 ### 单独检查训推差异
 
 `reward_fixture` 保留真实采样，使用固定奖励。训练更新前，Actor 在同一批采样结果上重算 LogProb，只比较有效回答 token。已有日志可直接在对应的 `LOG_DIR` 下查看，无需重新训练。

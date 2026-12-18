@@ -49,10 +49,17 @@ case $mode in
             exit 2
         fi
         degrees=(1 2 4)
+        if [[ -n ${CP_ENGRAM_PROBE:-} ]]; then
+            export CP_ROUTE_REPLAY=1
+        fi
         case ${CP_ROUTE_REPLAY:-0} in
             0) ;;
             1)
-                degrees+=(2_replay 4_replay)
+                if [[ -n ${CP_ENGRAM_PROBE:-} ]]; then
+                    degrees=(1 2_replay 4_replay)
+                else
+                    degrees+=(2_replay 4_replay)
+                fi
                 export CP_NO_PADDING=${CP_NO_PADDING:-1} CP_SEQUENCE_LENGTH=${CP_SEQUENCE_LENGTH:-384}
                 ;;
             *) echo "CP_ROUTE_REPLAY must be 0 or 1" >&2; exit 2 ;;
