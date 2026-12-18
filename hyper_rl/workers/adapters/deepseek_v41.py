@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Compact a single document for DeepSeek and restore dense logits after TP alignment."""
+"""Adapt a single DeepSeek document to HyperParallel's packed and CP execution paths."""
 
 from __future__ import annotations
 
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from functools import partial, wraps
 from typing import Any

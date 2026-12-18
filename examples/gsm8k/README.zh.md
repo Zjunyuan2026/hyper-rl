@@ -10,173 +10,22 @@
 
 从仓库根目录执行。训练和推理轮流使用同一组设备。启动参数依次为 **训练 DP、训练 TP、推理 DP、推理 TP**。训练 DP × TP × CP = 推理 DP × TP = 可见设备数。EP 复用训练设备。
 
-### 40 层 Flash 缩放模型与单机 16 卡验证
-
-以 [DeepSeek-V4.1-Flash 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json) 为输入，调用 HyperParallel 的裁剪接口。只构建文本主干，使用固定种子随机初始化，关闭视觉与 MTP，移除原始量化标记。保留全部 40 层、三段压缩比例、KV 和索引共享位置、第 20 层候选池（2048 块）、Top6 路由与官方词表。Engram 每个哈希桶基数独立设为 65536，可通过 `--bucket-base` 调整。专家激活比例和哈希冲突率随裁剪变化，不能用该模型评估预训练模型的回答质量。
-
-| 方案 | 隐藏维度 | MoE 中间维度 | 注意力头 / 索引头 | 路由专家 | 参数量 | 满足维度整除的 TP |
-|---|---:|---:|---:|---:|---:|---|
-| D4 | 1280 | 576 | 16 / 8 | 96 | 94.93 亿 | 1、2、4、8 |
-| D8 | 640 | 288 | 8 / 4 | 48 | 14.55 亿 | 1、2、4 |
-
-仓库已包含[官方配置、tokenizer、模板和许可证](assets/DeepSeek-V4.1-Flash/)。拉取代码后即可离线构建，无需下载权重或传输压缩包。可用 `--source` 指定其他本地原始元数据目录。请从仓库根目录使用配套 HyperParallel，在内存充足的机器上用单个 Python 进程构建。先用 D8 走通流程，切换 D4 时设置 `DIVISOR=4` 并重新执行从设置 `PAIR` 开始的步骤。
-
-```bash
-export DIVISOR=8 HF_HUB_OFFLINE=1
-export PAIR="/home/rl/models/DeepSeek/DeepSeek-V41-40L-D$DIVISOR"
-python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --divisor "$DIVISOR"
-python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --divisor "$DIVISOR" --output "$PAIR"
-```
-
-省略 `--output` 只生成临时 Engram 资源并统计 meta 参数量。正式构建拒绝覆盖现有目录，输出 `hf/`、`vllm/` 和含输入摘要的 `manifest.json`。每个分片按训练权重名称映射后回读核验，冻结的 Engram 表按 BF16 比较。D4 单份 BF16 参数约 19 GB，两份权重约 38 GB，构建还需要临时空间及主机内存。训练引擎加载、推理加载和显存峰值均需在目标 A3 上另行验证。
-
-下面假设同一容器可见 16 个逻辑设备。保持推理 DP16、TP1，逐条运行，先确认预检，再运行两步训练。若冷启动耗时或内存不足，先检查日志和资源。训练 TP 大于 1 时当前实现要求开启 EP，下面的 TP 对照两侧固定 EP16。各组使用相同的全局 16 条提示。只读模型目录可复用，日志目录需要可写。
-
-```bash
-export HF_MODEL="$PAIR/hf" VLLM_MODEL="$PAIR/vllm" TRAIN_DATA=/home/rl/datasets/gsm8k-6400-500/train.parquet LOG_DIR="/home/rl/results/dsv41_d$DIVISOR" RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh GLOBAL_PROMPTS=16 STEPS=2 ASCEND_RT_VISIBLE_DEVICES="$(seq -s, 0 15)"
-PREFLIGHT_ONLY=1 MODE=reward_fixture CP=1 EP=1 bash "$RUN" 16 1 16 1
-MODE=reward_fixture CP=1 EP=1 bash "$RUN" 16 1 16 1
-MODE=reward_fixture CP=1 EP=16 bash "$RUN" 16 1 16 1
-MODE=reward_fixture CP=1 EP=16 bash "$RUN" 4 4 16 1
-MODE=reward_fixture CP=2 EP=16 bash "$RUN" 2 4 16 1
-MODE=cp_consistency CP_SEQUENCE_LENGTH=385 CP=1 EP=1 bash "$RUN" 16 1 16 1
-MODE=cp_consistency CP_SEQUENCE_LENGTH=4097 CP=1 EP=1 bash "$RUN" 16 1 16 1
-```
-
-`reward_fixture` 验证训推流程，采样结果会变化。固定输入数值检查仅覆盖 TP1、EP1 下的 CP1/2/4。它跳过推理引擎，`CP_SEQUENCE_LENGTH` 控制合成输入总长度，默认 385，最后至多 256 个位置用于回答。4097 用来检查跨分片长前缀和非整除边界。D4 一轮检查仅 CP1 的三组 FP32 快照就可能接近 114 GB，运行前检查日志盘空间。按每次运行的 `summary.json` 和各组 `parameters/comparison.json` 判读结果。
-
 ### 4L4E 八卡训练 CP
 
-沿用下方 A3 环境要求。设置容器内的模型、数据和输出路径。源码与模型可以只读挂载，日志目录需要可写并支持符号链接。
-使用同一个启动器，`CP` 默认为 1。以下命令固定推理 DP8、TP1 和全局 8 条提示，每次只运行一组。
+使用下方 4L4E 示例的模型、数据、日志和设备环境变量。训练侧用 `CP` 选择 1、2、4，默认 1。每个微批次包含一个右侧填充的文档。以下命令保持推理 DP8、TP1，使用真实采样和固定奖励，每组训练两步。
 
 ```bash
-export HF_MODEL=/models/DeepSeek-V41-tiny-4L-4E-hf VLLM_MODEL=/models/DeepSeek-V41-tiny-4L-4E-vllm TRAIN_DATA=/data/gsm8k/train.parquet LOG_DIR=/output/deepseek_v41/cp
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 GLOBAL_PROMPTS=8 STEPS=2 DEEPSEEK_V41_RUNTIME=compat
-RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
-CP=2 PREFLIGHT_ONLY=1 bash "$RUN" 4 1 8 1
-CP=1 bash "$RUN" 8 1 8 1
-CP=2 bash "$RUN" 4 1 8 1
-CP=4 bash "$RUN" 2 1 8 1
+(for cp in 1 2 4; do CP=$cp EP=1 PREFLIGHT_ONLY=0 GLOBAL_PROMPTS=8 STEPS=2 MODE=reward_fixture bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh "$((8/cp))" 1 8 1 || exit $?; done)
 ```
 
-启动器按训练 DP 计算本地提示数和响应批量，保持 `micro_batch_size=1`。预检只检查配置和资源。
-两步训练可检查启动和反向传播流程。验证数值一致性还需固定输入、模型权重和训练目标，比较有效 token 的 LogProb 与梯度。
-
-### 固定输入的 CP 一致性测试
-
-设置上面的模型、数据、设备和日志路径后，从仓库根目录运行下面一行。保留原有预检依赖，运行时跳过 vLLM 采样。
-
-```bash
-MODE=cp_consistency CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-参数从 DP8、TP1、CP1 开始。启动器依次创建 CP1、CP2、CP4 三个独立的训练进程组，每组从同一检查点执行一次 Actor 更新。
-CP1 保存 8 组共 32 条合成序列，每组共享前 129 个 token，响应长度 250～256。固定奖励为 0、1、2、3。
-参考 LogProb 来自 CP1 初始策略。为避免组内优势抵消使策略损失恒为零，旧策略目标使用参考 LogProb 减去 0.03 倍的优势。
-CP2 和 CP4 直接重放上述数据。该测试用于定位训练侧数值偏差，不能证明真实采样或多步收敛一致。
-
-在启动日志的 `consistency reports` 路径中查看 `summary.json`。每组目录的 `parameters/comparison.json` 给出逐参数结果。
-请为 CP1 初始权重、裁剪前梯度、单步更新量和超差张量预留磁盘空间。初始参数必须逐字节相等。
-默认诊断阈值为有效 token LogProb 平均绝对误差 ≤ 0.01、最大绝对误差 ≤ 0.2。Loss 使用 2% 相对或 1e-4 绝对容差。
-梯度范数、梯度和更新量的全局 L2 允许约 2% 偏差。梯度还按参数检查相对 L2 和最大误差（2%、5%，绝对余量 1e-7）。
-逐参数更新量偏差只用于定位。数值超差时仍会完成三组比较并返回非零状态。初始化、通信或执行失败会提前退出。
-
-Indexer 的 KL 辅助损失独立注入梯度，HP 默认对本地查询取均值。训练 CP 适配将系数乘以本地查询长度与整条有效序列长度之比，并排除右侧填充查询，使各分片梯度之和与 CP1 使用相同分母。此修正只应用于启用了 Indexer KL 的训练微批次。
-
-默认的 385 变长用例与 384 等长用例使用不同的有效输入，不能直接用两次结果的差值判断填充的影响。用下面的命令在每个 CP 配置内做配对对照。它只用训练引擎，不涉及训推一致性。
-
-```bash
-MODE=cp_consistency CP_SEQUENCE_LENGTH=384 CP_NO_PADDING=1 CP_COMPARE_PADDING=1 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-每组先运行 384 个有效 token，再在末尾追加 4 个被屏蔽的位置，仅多做一次无梯度前向。CP1 会移除填充，CP2/4 会保留尾部，分片边界也随之改变。只有原始输入参与单步更新。为限制逐层记录的开销，配对模式限 4 层以内、原长不超过 512 且为 4 的倍数。
-
-各组 `padding.json` 的 `padding` 给出有效回答位置的 LogProb 误差。`row`、`query`、`target` 表示最大误差的样本、预测位置、目标位置，均从 0 开始。`padded_vs_unpadded` 对比同一组加填充前后，CP2/4 的 `vs_cp1` 对比未填充输入与 CP1。逐层检查 Engram 哈希编号、注意力输出、MoE 专家集合和 MLP 输出。若有效位置的哈希编号变化，优先检查跨分片上下文。专家集合变化还需排查分数接近时的排序差异。配对结果单独报告，不参与原有验收判定。
-
-CP2/4 的 `summary.json` 中，`gradient_diagnostics.indexer.norm_ratio` 表示该模块梯度范数与 CP1 之比，配合 `cosine` 区分倍数偏移与方向差异。`sign_flips` 统计双侧非零、符号相反的元素，`flips_ref_ge_1e_5` 仅计参考梯度绝对值至少为 1e-5 的翻转。统计覆盖所有被比较的梯度，包含通过的张量。以上字段仅用于诊断，不改变验收标准。
-
-### 固定 CP1 专家路由的训练侧对照
-
-使用同一份权重、相同输入和相同精度阈值，依次运行 CP1、原生 CP2/4、回放 CP2/4。每组都从初始权重开始，独立更新一步。该诊断只运行 Actor，无需启动 vLLM 或配置 `train.router_replay.mode`。
-
-```bash
-MODE=cp_consistency CP_ROUTE_REPLAY=1 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-回放要求 TP1、EP1、微批大小 1 和可被 4 整除的等长输入。单独开启 `CP_ROUTE_REPLAY=1` 时，脚本默认使用 384 个有效 token。Padding 对照需另行运行。
-
-CP1 记录每个输入位置的专家编号及顺序，保存到 `cp1/routes.pt`，并核对原生训练路由。回放先按 DP 分配样本，再按 CP 分配连续的输入位置。只固定专家编号，当前 Router 分数决定组合权重。HyperRL 的微批作用域覆盖概率计算、训练前向和反向重算。各组 `summary.json` 的 `routes` 记录检查结果，缺少调用或实际编号不符时会报错。
-
-查看本次报告目录下的 `route_comparison.json` 或日志中的 `[CP route comparison]`。分别比较同一 CP 度下 `native` 和 `replay` 的 LogProb、梯度、更新量误差。`overridden_sets` 统计回放前向中实际替换的 token 与层的组合数，忽略专家顺序。前层已回放，因此该计数可能与独立原生运行不同。若回放显著降低偏差，说明专家选择变化放大了误差，仍需单独评估剩余偏差。任一组超差都会在五组报告写完后返回非零状态。原生组验收结果独立保留。
-
-### 定点检查 Engram 门控和反向梯度
-
-若已通过逐参数报告定位到某层的 Engram，可设置 `CP_ENGRAM_PROBE=层号,HC编号,全局样本行,输入位置`。四个编号都从 0 开始，输入位置不做 next-token 偏移。使用现有模型环境，在仓库根目录运行以下示例。
-
-```bash
-MODE=cp_consistency CP_ENGRAM_PROBE=3,3,19,229 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-脚本只跑 CP1 原生记录、CP2 回放、CP4 回放，沿用路由对照的输入约束及验收阈值。目标位置所在的局部序列应当能唯一识别该 DP 分片内的样本。诊断仅观察训练步骤，遇到重算时保留实际收到反向梯度的记录。若缺少记录或匹配多次，测试会报错。
-
-日志中的 `[CP Engram probe]` 和本轮目录的 `engram_comparison.json` 汇总三组结果。即使最终精度断言失败，也可查看已写出的报告。每组的 `engram.pt` 保存所选位置的隐藏状态、投影输入、Key、门控中间值和梯度，以及同步后裁剪前的 WKV 参数梯度。
-
-- 先核对 `token_id`、`hash`，再比较实际的 `dot`、`clamp`、`signed_root`、`gate`。当 `gate_grad` 非零时，`gate_slope` 为 `dot_grad / gate_grad`。对照 `key_grad_norm` 和 `hidden_max_abs` 判断小的前向差异是否伴随梯度放大。
-- 将所选 HC 的 Key 输出梯度除以 DP×CP，按 HP 梯度平均口径与实际 WKV 输入做外积。用该位置相对 CP1 的外积差估计其影响。对每个范围（`hc`、`key`、`wkv`、`all_gradients`），`removed_energy_fraction` 等于从梯度差中减去该项前后的平方范数降幅。负值表示存在抵消，总差为零时返回 null。该估计受低精度乘加和归约舍入影响。
-- `all_gradients.residual_relative_l2` 使用原 CP1 全局梯度范数作分母。它描述梯度差的算术分解，不能预测删除该 token 后重新训练的效果或 AdamW 更新偏差。
-
-### 一次定位第 0 层 Attention 的前向差异
-
-在已设置模型、数据和设备环境变量的训练容器内，从仓库根目录运行以下命令。
-
-```bash
-MODE=cp_attention CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-脚本自动读取第 0 层的压缩比，支持纯滑窗以及压缩比为 1 或 2 的 CSA2。固定无 Padding 输入，序列长度需在 257 到 512 之间且能被 4 整除。脚本依次运行 CP1、CP2、CP4。每组校验初始权重，执行一次普通前向和两次带探针的前向。它不运行 rollout、反向传播或优化器更新。
-
-直接查看日志中的 `[CP attention]` 和本轮目录的 `attention_comparison.json`。各组的 `diagnosis` 优先报告重复性或探针干扰，再报告 KV 传输异常，最后列出相对 CP1 最早有差异的观测点。若 CP1 自身不稳定，其他组的比较也应暂停解读。
-
-- `transport` 按全局位置逐项核对各分片收到的 KV 和同组发送前的 KV。相邻分片重复接收的滑窗位置会分别检查。
-- 压缩层的 `compressed_transport` 单独核对发送前与接收后的压缩 KV，兼容完整汇聚和前缀传输。`topk` 比较每个查询选择的全局压缩键索引，忽略末尾补齐的空槽。
-- `stages` 记录输入、位置编码、投影、RoPE、注意力与输出投影的变动数、最大绝对差及全局坐标。坐标采用从零开始的样本行号和序列位置。压缩层的 `compressed_latent`、`compressed_rope`、`compressed_received` 和 `compressed_transport` 使用全局压缩键编号。
-- `sparse_changes_with_matched_q_kv` 统计 Q、滑窗内 KV、Top-K 索引及所选压缩 KV 均相同、注意力输出却不同的查询。该指标本身不能区分掩码、算子实现和舍入差异。
-- `fp32_samples` 使用 HyperParallel 的 CPU FP32 参考实现，对每个分片的首尾位置和注意力输出差异最大的位置做抽样对照。比较各组与各自参考值的偏差，以及两组参考值之间的偏差。
-
-临时张量随启动脚本退出清理。重复性或 KV 传输检查失败时，脚本写出汇总后返回非零状态。普通浮点差异仅作定位，训练精度仍需使用 `cp_consistency` 验收。
-
-### 离线分析 AdamW 单步更新误差
-
-完成上述 Engram 诊断后，在仓库根目录运行以下命令。只需 CPU、PyTorch 和 PyYAML，无需加载模型或重新训练。
-
-```bash
-python examples/gsm8k/scripts/analyze_deepseek_v41_adamw.py "${LOG_DIR:-output/deepseek_v41}"
-```
-
-脚本打印选中的最近一次完整诊断目录，也可直接传入本轮的目录。默认使用启动脚本的 tiny 配方，若使用了其他配方，请通过 `--config` 指定原 YAML。加 `--details` 可查看逐参数校验结果。所有比例用小数表示。
-
-- `measured` 使用全模型实测更新量。误差占比的分母是所有参数更新差的平方和。`relative_l2_excluding_engram_error` 只从分子扣除 Engram 误差，分母仍为 CP1 整体更新范数。
-- `simulation` 只分析保留了梯度的参数。脚本用裁剪前梯度和原裁剪系数重算 FP32 AdamW 第一步。若 CP1 更新向量、回放组更新范数或更新差范数的相对偏差超过 0.5%，该参数列入 `rejected`。这一检查只用于离线估计，原 CP 验收标准不变。
-- 先读 `measured_error_coverage` 了解已校验参数覆盖的实测误差占比。`estimated_fraction_of_total_error` 按 CP1 梯度绝对值是否小于 1e-5（`small`）及是否严格异号（`flip`）分组。未保存的梯度无法分组。回放组仅有实测范数，分组结果为估计值。
-- `token` 只将所选 HC 的 Key 梯度外积替换为 CP1 对应项，保持其他梯度和裁剪系数不变。`removed_error_fraction` 为估算的全局更新误差平方和降幅，可为负。`residual_update_relative_l2` 为替换后的全局相对 L2 估计。该计算无法预测重新训练后的变化。
-
-### 单独检查训推差异
-
-`reward_fixture` 保留真实采样，使用固定奖励。训练更新前，Actor 在同一批采样结果上重算 LogProb，只比较有效回答 token。已有日志可直接在对应的 `LOG_DIR` 下查看，无需重新训练。
-
-```bash
-grep -H 'hyper_rl.utils.monitoring | step=' "$LOG_DIR"/reward_fixture_*.log | grep -oE '^.*\.log:.*step=[0-9]+ \||((training/(log_probs_valid_tokens|rollout_log_probs_diff_(mean|max|std)|rollout_actor_log_probs_pearson_corr)|weight_sync/streaming_(acked_buckets|bucket_count))=[^, ]+)'
-```
-
-先核对有效 token 数和权重同步确认桶数，再看平均绝对差、最大绝对差和相关系数，尤其关注首次权重更新后的下一步。各 CP 配置独立采样，跨运行的均值仅供观察趋势。固定输入的 CP 验收阈值不适用于判定训推一致性。
+检查每步梯度范数、优化器更新次数、同步确认桶数和训推 LogProb 差异。固定奖励仅用于验证训练流程，各组独立采样，不能据此判断数值一致性。使用真实 GSM8K 奖励时将 `MODE` 设为 `train`。
 
 ### 本地单元测试
 
 在已安装项目测试依赖的环境中运行以下命令，无需 NPU、模型或数据集。覆盖并行配置、序列对齐、权重重载和指标聚合。
 
 ```bash
-python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py \
+python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py tests/ut/trainer/test_deepseek_v41_cp.py \
   tests/ut/rollout/test_rollout_topology.py tests/ut/utils/test_monitoring_metrics.py
 ```
 

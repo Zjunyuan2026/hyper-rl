@@ -8,95 +8,11 @@ Use the paired native and unified runs to compare GSM8K reward, step time and ro
 
 ## DeepSeek V4.1 single-node tests
 
-For the [40-layer Flash model builder and 16-device commands](README.zh.md#40-层-flash-缩放模型与单机-16-卡验证),
-use the bundled [official Flash metadata](assets/DeepSeek-V4.1-Flash/) offline. Run
-`python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --divisor 8`
-for a meta-device parameter count. Add `--output "$PAIR"` to export random, paired HF and vLLM text checkpoints.
-Divisor 4 keeps eight index heads for TP8. Divisor 8 keeps four for TP4.
-Set `CP_SEQUENCE_LENGTH=4097` in `MODE=cp_consistency` for long synthetic inputs. The default remains 385.
-Use `CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384` for a uniform-length control. Check
-`gradient_diagnostics` in each CP2/4 summary for module norm ratios, cosine similarities and sign flips
-over all gradients. The pass criteria are unchanged.
-
-Add `CP_COMPARE_PADDING=1` to that uniform control for a training-only comparison on models with
-up to four layers and input lengths up to 512. Each mesh repeats its forward with four masked
-positions appended to the same tokens. Only the original batch is updated. Each `padding.json`
-reports the worst valid response position and layer differences in Engram hashes, attention outputs,
-expert sets and MLP outputs. CP2/4 also compare their unpadded traces with CP1 in `vs_cp1`.
-These additional diagnostics do not affect the verdict.
-
-For a training-only routing control, run the following command with the same model environment.
-
-```bash
-MODE=cp_consistency CP_ROUTE_REPLAY=1 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-CP1 saves the original ordered expert IDs in `cp1/routes.pt`. Native CP2/4 and replay CP2/4 each
-start from the same weights. Replay uses local slices of CP1 IDs with differentiable current scores,
-including during backward recomputation. This control requires unpadded inputs, TP1, EP1 and one
-document per micro-batch. It runs independently of vLLM and rollout router replay. Compare the
-native and replay errors in `route_comparison.json`. The replay field `overridden_sets` counts
-token-layer expert sets replaced during scoring. Any tolerance failure still yields a nonzero exit
-after all five reports are written. Missing or inconsistent route coverage stops the test early.
-
-To inspect a single Engram gate during training, set `CP_ENGRAM_PROBE=layer,hc,row,position`.
-All indices are zero-based. The row is global and the position indexes the unshifted input.
-
-```bash
-MODE=cp_consistency CP_ENGRAM_PROBE=3,3,19,229 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-This runs only CP1 capture and CP2/4 replay with the same thresholds. The local input shard must
-uniquely identify the row within its DP batch. The probe retains the graph that received gradients
-across checkpoint recomputation. See `engram_comparison.json` for observed gate values, gradients
-and the local slope (`dot_grad / gate_grad` when defined). Each case saves tensors in `engram.pt`.
-For the chosen HC stream, the probe estimates a token's WKV gradient from the outer product of
-its Key gradient (divided by DP×CP for HP averaging) and the projection input. Subtracting its
-difference from CP1 gives the residual at HC, Key, WKV and global gradient scope.
-`removed_energy_fraction` is the signed fractional decrease in squared error, including cross terms.
-Rounding can affect this estimate. It does not measure the effect of removing a token from training.
-
-Trace all three meshes in one forward-only run. The probe detects layer-zero sliding-window attention
-and CSA2 compression ratios 1 and 2. The fixed unpadded length must be divisible by four and within 257–512.
-
-```bash
-MODE=cp_attention CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-Each mesh checks initial weights and runs one ordinary and two traced Actor scoring passes.
-Read `[CP attention]` and `attention_comparison.json` for repeatability, the earliest observed difference
-from CP1, and received KV compared with actual sender values, including overlapping window positions.
-Coordinates use zero-based global rows and token positions. Compressed KV stages use global compressed
-key IDs. `compressed_transport` checks the received full or prefix bank against its senders. `topk`
-compares global selections per query, ignoring trailing padding. `sparse_changes_with_matched_q_kv`
-counts changed outputs with identical queries, raw windows, selected IDs and selected compressed KV.
-Mask handling and kernel rounding
-can both affect this count. `fp32_samples` compares both meshes with HP's CPU reference at each
-shard's first, last and worst attention positions. Temporary tensors are removed on launcher exit.
-Repeat or transport failures return a nonzero status after writing the report. Numerical differences
-are diagnostic only. Use `cp_consistency` for the separate training checks.
-
-Analyze the saved single-step AdamW updates on CPU with PyTorch and PyYAML from the repository root.
-Pass a run directory or its parent to select the latest complete Engram probe. Use `--config` for a
-different launch YAML and `--details` for per-tensor calibration.
-
-```bash
-python examples/gsm8k/scripts/analyze_deepseek_v41_adamw.py "${LOG_DIR:-output/deepseek_v41}"
-```
-
-`measured` covers the whole model. Error fractions use the sum of squared update differences.
-`simulation` uses only saved gradients. It excludes tensors where CPU reconstruction differs by over
-0.5% from the CP1 delta vector, replay delta norm or delta difference norm. This leaves CP acceptance
-unchanged. Check `measured_error_coverage` before interpreting estimated fractions by strict sign flip
-and CP1 gradient magnitude (`small` means below 1e-5). Replay cases only store norms for updates.
-`token` estimates the signed reduction in global squared update error and residual relative L2 when
-replacing only the selected HC Key outer product with CP1's, holding clipping and other gradients fixed.
-
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 
 ```bash
-python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py \
+python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py tests/ut/trainer/test_deepseek_v41_cp.py \
   tests/ut/rollout/test_rollout_topology.py tests/ut/utils/test_monitoring_metrics.py
 ```
 
@@ -108,36 +24,16 @@ The two roles take turns on the same devices. EP shares the trainer devices.
 
 ### Training CP on eight devices
 
-Set the model, data, device and log variables in the 4L4E example below. Use the same launcher with
-`CP` set per command (default 1). Keep the native rollout at DP8/TP1. Run one command at a time.
+Use the model, data, log and device variables from the 4L4E example below. Trainer CP supports
+1 (default), 2 and 4 with one right-padded document per micro-batch. Keep rollout at DP8/TP1.
+Run two steps per mesh with real sampling and fixed rewards.
 
 ```bash
-RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
-CP=2 PREFLIGHT_ONLY=1 bash "$RUN" 4 1 8 1
-CP=1 STEPS=2 bash "$RUN" 8 1 8 1
-CP=2 STEPS=2 bash "$RUN" 4 1 8 1
-CP=4 STEPS=2 bash "$RUN" 2 1 8 1
+(for cp in 1 2 4; do CP=$cp EP=1 PREFLIGHT_ONLY=0 GLOBAL_PROMPTS=8 STEPS=2 MODE=reward_fixture bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh "$((8/cp))" 1 8 1 || exit $?; done)
 ```
 
-The launcher scales local prompts and responses with trainer DP and keeps one document per forward.
-These smoke runs exercise the training path. Numerical comparisons require identical weights, tokens and targets.
-
-### Fixed-input CP comparison
-
-Use the same model, dataset, device and output paths as the 4L4E run. From the repository root run
-
-```bash
-MODE=cp_consistency CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
-```
-
-The launcher runs CP1, CP2 and CP4 sequentially, starting each from the same checkpoint for one Actor update.
-The usual preflight still runs. No rollout server is started. CP1 saves 32 synthetic sequences and fixed targets.
-The reference uses CP1 scores and the old scores subtract 0.03 times the centered, normalized advantages.
-Allow disk space for initial parameters, gradients, updates and mismatches. See `summary.json` in the printed
-report directory and `cp*/parameters/comparison.json` for individual tensors. Initial weights must match exactly.
-Diagnostic gates use mean/max absolute LogProb errors of 0.01/0.2, loss tolerances of 2% or 1e-4, and about 2%
-global relative L2 for gradients and updates. Per-parameter gradients also use 2% L2 and 5% peak limits with a
-1e-7 floor. Per-parameter update errors are diagnostic. A failed numerical comparison returns nonzero after CP4.
+Check gradient norms, optimizer steps, acknowledged weight buckets and rollout log-probability differences.
+Independent samples only test functionality. Use `MODE=train` for real GSM8K rewards.
 
 ### DP and TP regression runs
 
