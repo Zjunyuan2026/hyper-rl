@@ -48,6 +48,15 @@ case $mode in
             echo "Use CP=1 EP=1 with TP1 and a world divisible by 4. The check runs CP1/2/4." >&2
             exit 2
         fi
+        degrees=(1 2 4)
+        case ${CP_ROUTE_REPLAY:-0} in
+            0) ;;
+            1)
+                degrees+=(2_replay 4_replay)
+                export CP_NO_PADDING=${CP_NO_PADDING:-1} CP_SEQUENCE_LENGTH=${CP_SEQUENCE_LENGTH:-384}
+                ;;
+            *) echo "CP_ROUTE_REPLAY must be 0 or 1" >&2; exit 2 ;;
+        esac
         entry=tests/st/_deepseek_v41_cp_consistency.py
         ;;
     reload) entry=tests/st/_deepseek_v41_reload.py ;;
@@ -83,9 +92,10 @@ args+=("--train.checkpoint.output_dir=$logs/checkpoints" "--logging.wandb.direct
         report=${log%.log}
         mkdir "$report" || exit 1
         echo "[DeepSeek V4.1] consistency reports: $report"
-        for degree in 1 2 4; do
-            echo "[DeepSeek V4.1] fixed batch DP=$((world / degree)) CP=$degree, one optimizer step"
-            "${launch[@]}" "$report" "$degree" || exit $?
+        for run in "${degrees[@]}"; do
+            degree=${run%%_*}
+            echo "[DeepSeek V4.1] fixed batch DP=$((world / degree)) CP=$degree case=cp$run, one optimizer step"
+            "${launch[@]}" "$report" "$run" || exit $?
         done
     else
         "${launch[@]}" || exit $?

@@ -25,6 +25,20 @@ reports the worst valid response position and layer differences in Engram hashes
 expert sets and MLP outputs. CP2/4 also compare their unpadded traces with CP1 in `vs_cp1`.
 These additional diagnostics do not affect the verdict.
 
+For a training-only routing control, run the following command with the same model environment.
+
+```bash
+MODE=cp_consistency CP_ROUTE_REPLAY=1 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+```
+
+CP1 saves the original ordered expert IDs in `cp1/routes.pt`. Native CP2/4 and replay CP2/4 each
+start from the same weights. Replay uses local slices of CP1 IDs with differentiable current scores,
+including during backward recomputation. This control requires unpadded inputs, TP1, EP1 and one
+document per micro-batch. It runs independently of vLLM and rollout router replay. Compare the
+native and replay errors in `route_comparison.json`. The replay field `overridden_sets` counts
+token-layer expert sets replaced during scoring. Any tolerance failure still yields a nonzero exit
+after all five reports are written. Missing or inconsistent route coverage stops the test early.
+
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 
