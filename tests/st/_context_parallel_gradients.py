@@ -30,7 +30,7 @@ from hyper_rl.workers.engine import optimizer as optimizer_engine
 
 
 def _digest(value: torch.Tensor) -> str:
-    return hashlib.sha256(value.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+    return hashlib.sha256(value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
 def _errors(actual: torch.Tensor, reference: torch.Tensor) -> dict:

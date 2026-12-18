@@ -11,6 +11,8 @@ cp_size=${CP:-1}
 [[ $cp_size =~ ^(1|2|4)$ ]] || { echo "CP must be 1, 2 or 4" >&2; exit 2; }
 prompts=${GLOBAL_PROMPTS:-8}
 steps=${STEPS:-3}
+mode=${MODE:-train}
+if [[ $mode == cp_consistency ]]; then steps=1; fi
 for n in "$@" "$prompts" "$steps"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive integer, got $n" >&2; exit 2; }
 done
@@ -33,7 +35,6 @@ export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false VLLM_
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4} PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export HYPER_RL_VLLM_LEADER_FIRST=1
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-mode=${MODE:-train}
 config=examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml
 args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp" "--train.accelerator.cp=$cp_size"
     "--rollout.vllm.data_parallel_size=$rdp" "--rollout.vllm.tensor_parallel_size=$rtp"
@@ -42,13 +43,20 @@ args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp" 
 entry=scripts/train_rl.py
 case $mode in
     train) ;;
+    cp_consistency)
+        if ((cp_size != 1 || tp != 1 || world % 4 || ${EP:-1} != 1)); then
+            echo "Use CP=1 EP=1 with TP1 and a world divisible by 4. The check runs CP1/2/4." >&2
+            exit 2
+        fi
+        entry=tests/st/_deepseek_v41_cp_consistency.py
+        ;;
     reload) entry=tests/st/_deepseek_v41_reload.py ;;
     reward_fixture)
         args+=(--agentic.module_path=tests.st._deepseek_v41_reward_fixture
                --agentic.environment=deepseek_v41_reward_fixture --rollout.num_return_sequences=4
                --train.learning_gate.enabled=true --train.learning_gate.require_mixed_rewards=true)
         ;;
-    *) echo "MODE must be train, reload or reward_fixture" >&2; exit 2 ;;
+    *) echo "MODE must be train, reload, reward_fixture or cp_consistency" >&2; exit 2 ;;
 esac
 logs=${LOG_DIR:-output/deepseek_v41}
 mkdir -p "$logs"
@@ -69,7 +77,18 @@ args+=("--train.checkpoint.output_dir=$logs/checkpoints" "--logging.wandb.direct
     if [[ ${PREFLIGHT_ONLY:-0} == 1 ]]; then exit 0; fi
     export PYTHONPATH="$work:$PYTHONPATH"
     export TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-$logs/torch_extensions}
-    python -m torch.distributed.run --nproc-per-node="$world" --master-port="${MASTER_PORT:-62599}" \
-        "$entry" "$work/launch.yaml" || exit $?
+    launch=(python -m torch.distributed.run --nproc-per-node="$world" --master-port="${MASTER_PORT:-62599}"
+            "$entry" "$work/launch.yaml")
+    if [[ $mode == cp_consistency ]]; then
+        report=${log%.log}
+        mkdir "$report" || exit 1
+        echo "[DeepSeek V4.1] consistency reports: $report"
+        for degree in 1 2 4; do
+            echo "[DeepSeek V4.1] fixed batch DP=$((world / degree)) CP=$degree, one optimizer step"
+            "${launch[@]}" "$report" "$degree" || exit $?
+        done
+    else
+        "${launch[@]}" || exit $?
+    fi
     echo "[DeepSeek V4.1] completed $mode"
 } 2>&1 | grep --line-buffered -Fvx 'ninja: no work to do.' | tee "$log"
