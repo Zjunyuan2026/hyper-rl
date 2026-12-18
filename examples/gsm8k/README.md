@@ -56,6 +56,22 @@ difference from CP1 gives the residual at HC, Key, WKV and global gradient scope
 `removed_energy_fraction` is the signed fractional decrease in squared error, including cross terms.
 Rounding can affect this estimate. It does not measure the effect of removing a token from training.
 
+Analyze the saved single-step AdamW updates on CPU with PyTorch and PyYAML from the repository root.
+Pass a run directory or its parent to select the latest complete Engram probe. Use `--config` for a
+different launch YAML and `--details` for per-tensor calibration.
+
+```bash
+python examples/gsm8k/scripts/analyze_deepseek_v41_adamw.py "${LOG_DIR:-output/deepseek_v41}"
+```
+
+`measured` covers the whole model. Error fractions use the sum of squared update differences.
+`simulation` uses only saved gradients. It excludes tensors where CPU reconstruction differs by over
+0.5% from the CP1 delta vector, replay delta norm or delta difference norm. This leaves CP acceptance
+unchanged. Check `measured_error_coverage` before interpreting estimated fractions by strict sign flip
+and CP1 gradient magnitude (`small` means below 1e-5). Replay cases only store norms for updates.
+`token` estimates the signed reduction in global squared update error and residual relative L2 when
+replacing only the selected HC Key outer product with CP1's, holding clipping and other gradients fixed.
+
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 

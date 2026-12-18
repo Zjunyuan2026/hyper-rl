@@ -126,6 +126,21 @@ MODE=cp_consistency CP_ENGRAM_PROBE=3,3,19,229 CP_COMPARE_PADDING=0 CP_NO_PADDIN
 - 将所选 HC 的 Key 输出梯度除以 DP×CP，按 HP 梯度平均口径与实际 WKV 输入做外积。用该位置相对 CP1 的外积差估计其影响。对每个范围（`hc`、`key`、`wkv`、`all_gradients`），`removed_energy_fraction` 等于从梯度差中减去该项前后的平方范数降幅。负值表示存在抵消，总差为零时返回 null。该估计受低精度乘加和归约舍入影响。
 - `all_gradients.residual_relative_l2` 使用原 CP1 全局梯度范数作分母。它描述梯度差的算术分解，不能预测删除该 token 后重新训练的效果或 AdamW 更新偏差。
 
+### 离线分析 AdamW 单步更新误差
+
+完成上述 Engram 诊断后，在仓库根目录运行以下命令。只需 CPU、PyTorch 和 PyYAML，无需加载模型或重新训练。
+
+```bash
+python examples/gsm8k/scripts/analyze_deepseek_v41_adamw.py "${LOG_DIR:-output/deepseek_v41}"
+```
+
+脚本打印选中的最近一次完整诊断目录，也可直接传入本轮的目录。默认使用启动脚本的 tiny 配方，若使用了其他配方，请通过 `--config` 指定原 YAML。加 `--details` 可查看逐参数校验结果。所有比例用小数表示。
+
+- `measured` 使用全模型实测更新量。误差占比的分母是所有参数更新差的平方和。`relative_l2_excluding_engram_error` 只从分子扣除 Engram 误差，分母仍为 CP1 整体更新范数。
+- `simulation` 只分析保留了梯度的参数。脚本用裁剪前梯度和原裁剪系数重算 FP32 AdamW 第一步。若 CP1 更新向量、回放组更新范数或更新差范数的相对偏差超过 0.5%，该参数列入 `rejected`。这一检查只用于离线估计，原 CP 验收标准不变。
+- 先读 `measured_error_coverage` 了解已校验参数覆盖的实测误差占比。`estimated_fraction_of_total_error` 按 CP1 梯度绝对值是否小于 1e-5（`small`）及是否严格异号（`flip`）分组。未保存的梯度无法分组。回放组仅有实测范数，分组结果为估计值。
+- `token` 只将所选 HC 的 Key 梯度外积替换为 CP1 对应项，保持其他梯度和裁剪系数不变。`removed_error_fraction` 为估算的全局更新误差平方和降幅，可为负。`residual_update_relative_l2` 为替换后的全局相对 L2 估计。该计算无法预测重新训练后的变化。
+
 ### 单独检查训推差异
 
 `reward_fixture` 保留真实采样，使用固定奖励。训练更新前，Actor 在同一批采样结果上重算 LogProb，只比较有效回答 token。已有日志可直接在对应的 `LOG_DIR` 下查看，无需重新训练。
