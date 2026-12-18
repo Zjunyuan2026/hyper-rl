@@ -36,6 +36,7 @@ def test_training_cp_recipe(tmp_path: Path, size: int, monkeypatch: pytest.Monke
     config = load_config(str(path), [f"--train.accelerator.dp_shard={8 // size}", f"--train.accelerator.cp={size}"])
     (tmp_path / "config.json").write_text(json.dumps({
         "architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "n_routed_experts": 4,
+        "num_hidden_layers": 4, "num_experts_per_tok": 2,
     }), encoding="utf-8")
     config["model"].update(weights_path=str(tmp_path), tokenizer_path=str(tmp_path))
     for split in ("train", "test"):
@@ -75,7 +76,7 @@ class _TinyModel(torch.nn.Module):
 def _role(size, rank, *, bound=True):
     mesh = SimpleNamespace(size=lambda: size, get_local_rank=lambda: rank, get_group=lambda: "cp")
     model = _TinyModel(mesh if bound else None)
-    setup = SimpleNamespace(mesh_context=SimpleNamespace(cp_size=size, tp_size=1, sequence_parallel=False))
+    setup = SimpleNamespace(mesh_context=SimpleNamespace(cp_size=size, tp_size=1, ep_size=1, sequence_parallel=False))
     _prepare_role_model(model, setup, "dense", 0)
     return model
 
