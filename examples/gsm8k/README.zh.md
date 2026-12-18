@@ -126,6 +126,25 @@ MODE=cp_consistency CP_ENGRAM_PROBE=3,3,19,229 CP_COMPARE_PADDING=0 CP_NO_PADDIN
 - 将所选 HC 的 Key 输出梯度除以 DP×CP，按 HP 梯度平均口径与实际 WKV 输入做外积。用该位置相对 CP1 的外积差估计其影响。对每个范围（`hc`、`key`、`wkv`、`all_gradients`），`removed_energy_fraction` 等于从梯度差中减去该项前后的平方范数降幅。负值表示存在抵消，总差为零时返回 null。该估计受低精度乘加和归约舍入影响。
 - `all_gradients.residual_relative_l2` 使用原 CP1 全局梯度范数作分母。它描述梯度差的算术分解，不能预测删除该 token 后重新训练的效果或 AdamW 更新偏差。
 
+### 一次定位第 0 层 Attention 的前向差异
+
+在已设置模型、数据和设备环境变量的训练容器内，从仓库根目录运行以下命令。
+
+```bash
+MODE=cp_attention CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+```
+
+此模式适用于第 0 层使用非压缩滑窗注意力的 V4.1 减层模型。固定无 Padding 输入，序列长度需在 257 到 512 之间且能被 4 整除。脚本依次运行 CP1、CP2、CP4。每组校验初始权重，执行一次普通前向和两次带探针的前向。它不运行 rollout、反向传播或优化器更新。
+
+直接查看日志中的 `[CP attention]` 和本轮目录的 `attention_comparison.json`。各组的 `diagnosis` 优先报告重复性或探针干扰，再报告 KV 传输异常，最后列出相对 CP1 最早有差异的观测点。若 CP1 自身不稳定，其他组的比较也应暂停解读。
+
+- `transport` 按全局位置逐项核对各分片收到的 KV 和同组发送前的 KV。相邻分片重复接收的滑窗位置会分别检查。
+- `stages` 记录输入、位置编码、投影、RoPE、注意力与输出投影的变动数、最大绝对差及全局坐标。坐标采用从零开始的样本行号和序列位置。
+- `sparse_changes_with_matched_q_kv` 统计 Q 和可见窗口全部 KV 均相同、注意力输出却不同的查询。该指标本身不能区分掩码、算子实现和舍入差异。
+- `fp32_samples` 使用 HyperParallel 的 CPU FP32 参考实现，对每个分片的首尾位置和注意力输出差异最大的位置做抽样对照。比较各组与各自参考值的偏差，以及两组参考值之间的偏差。
+
+临时张量随启动脚本退出清理。重复性或 KV 传输检查失败时，脚本写出汇总后返回非零状态。普通浮点差异仅作定位，训练精度仍需使用 `cp_consistency` 验收。
+
 ### 离线分析 AdamW 单步更新误差
 
 完成上述 Engram 诊断后，在仓库根目录运行以下命令。只需 CPU、PyTorch 和 PyYAML，无需加载模型或重新训练。

@@ -12,7 +12,7 @@ cp_size=${CP:-1}
 prompts=${GLOBAL_PROMPTS:-8}
 steps=${STEPS:-3}
 mode=${MODE:-train}
-if [[ $mode == cp_consistency ]]; then steps=1; fi
+if [[ $mode == cp_consistency || $mode == cp_attention ]]; then steps=1; fi
 for n in "$@" "$prompts" "$steps"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive integer, got $n" >&2; exit 2; }
 done
@@ -41,14 +41,17 @@ args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp" 
     "--train.prompt_batch_size=$((prompts / dp))"
     "--train.max_steps=$steps" --evaluation.enabled=false --logging.log_samples=0)
 entry=scripts/train_rl.py
+if [[ $mode == cp_consistency || $mode == cp_attention ]]; then
+    if ((cp_size != 1 || tp != 1 || world % 4 || ${EP:-1} != 1)); then
+        echo "Use CP=1 EP=1 with TP1 and a world divisible by 4. The check runs CP1/2/4." >&2
+        exit 2
+    fi
+    degrees=(1 2 4)
+fi
 case $mode in
     train) ;;
+    cp_attention) entry=tests/st/_deepseek_v41_cp_attention.py ;;
     cp_consistency)
-        if ((cp_size != 1 || tp != 1 || world % 4 || ${EP:-1} != 1)); then
-            echo "Use CP=1 EP=1 with TP1 and a world divisible by 4. The check runs CP1/2/4." >&2
-            exit 2
-        fi
-        degrees=(1 2 4)
         if [[ -n ${CP_ENGRAM_PROBE:-} ]]; then
             export CP_ROUTE_REPLAY=1
         fi
@@ -72,7 +75,7 @@ case $mode in
                --agentic.environment=deepseek_v41_reward_fixture --rollout.num_return_sequences=4
                --train.learning_gate.enabled=true --train.learning_gate.require_mixed_rewards=true)
         ;;
-    *) echo "MODE must be train, reload, reward_fixture or cp_consistency" >&2; exit 2 ;;
+    *) echo "MODE must be train, reload, reward_fixture, cp_consistency or cp_attention" >&2; exit 2 ;;
 esac
 logs=${LOG_DIR:-output/deepseek_v41}
 mkdir -p "$logs"
@@ -95,15 +98,20 @@ args+=("--train.checkpoint.output_dir=$logs/checkpoints" "--logging.wandb.direct
     export TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-$logs/torch_extensions}
     launch=(python -m torch.distributed.run --nproc-per-node="$world" --master-port="${MASTER_PORT:-62599}"
             "$entry" "$work/launch.yaml")
-    if [[ $mode == cp_consistency ]]; then
+    if [[ $mode == cp_consistency || $mode == cp_attention ]]; then
         report=${log%.log}
         mkdir "$report" || exit 1
-        echo "[DeepSeek V4.1] consistency reports: $report"
+        echo "[DeepSeek V4.1] $mode reports: $report"
+        action="one optimizer step"
+        if [[ $mode == cp_attention ]]; then action="forward only, native plus two traced passes"; fi
         for run in "${degrees[@]}"; do
             degree=${run%%_*}
-            echo "[DeepSeek V4.1] fixed batch DP=$((world / degree)) CP=$degree case=cp$run, one optimizer step"
+            echo "[DeepSeek V4.1] fixed batch DP=$((world / degree)) CP=$degree case=cp$run, $action"
             "${launch[@]}" "$report" "$run" || exit $?
         done
+        if [[ $mode == cp_attention ]]; then
+            python "$entry" "$work/launch.yaml" "$report" report || exit $?
+        fi
     else
         "${launch[@]}" || exit $?
     fi
