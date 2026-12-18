@@ -14,6 +14,7 @@
 # ============================================================================
 """CPU regression for the fixed DS4.1 batch and comparison verdict."""
 from contextlib import nullcontext
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -55,6 +56,87 @@ def test_long_context_fixture():
     aligned = check._fixture(8, 384, uniform=True)
     assert aligned["attention_mask"].all()
     assert aligned["action_mask"].sum() == 32 * 256
+
+
+def test_padding_preserves_training_targets():
+    """Only masked suffixes change, including shifted old and reference scores."""
+    data = check._fixture(1, 384, uniform=True)
+    data.update(old_log_probs=data["advantages"] - 1, reference_log_probs=data["advantages"] + 1)
+    batch = check._experience(data, 1, 0, "cpu")
+    padded = check._pad_batch(batch)
+    for name, value in data.items():
+        actual = getattr(padded, name)
+        if name == "rewards":
+            assert torch.equal(actual, value)
+        else:
+            assert torch.equal(actual[:, :-4], value)
+            assert not actual[:, -4:].any()
+    delta = torch.zeros_like(data["advantages"])
+    delta[0, 0], delta[1, 127] = 100, .2
+    stats = check._positions(delta, batch.action_mask[:, 1:].bool())
+    assert stats["passed"] and stats["over_0_2"] == 0
+    assert (stats["row"], stats["query"], stats["target"]) == (1, 127, 128)
+
+
+@pytest.mark.parametrize("degree", [1, 2, 4])
+def test_padding_trace(tmp_path, monkeypatch, degree):
+    """Inject a single padded-only discrepancy, keeping the main verdict independent."""
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    layer = SimpleNamespace(self_attn=torch.nn.Identity(), mlp=torch.nn.Identity(),
+                            engram=SimpleNamespace(embed=torch.nn.Identity()))
+    layer.mlp.gate = torch.nn.Identity()
+    model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    if degree > 1:
+        model.unified_cp_mesh = SimpleNamespace(size=lambda: degree, get_group=lambda: "cp")
+
+        def gather(parts, local, group):
+            assert group == "cp"
+            for part in parts:
+                part.copy_(local)
+
+        monkeypatch.setattr(torch.distributed, "all_gather", gather)
+
+    def compute(batch):
+        scores = batch.sequences[:, 1:].float()
+        for i, row in enumerate(batch.sequences):
+            ids = row[:row.numel() // degree, None]
+            hidden = torch.zeros_like(ids[None], dtype=torch.float32)
+            experts = torch.arange(2).expand(len(ids), -1)
+            if row.numel() > 384:
+                experts = experts.flip(-1)
+                if i == 2:
+                    hidden[0, 191 % len(ids)] += 1
+                    scores[i, 191] += 1
+                    experts[191 % len(ids), 0] += 2
+            layer.engram.embed(ids[None])
+            layer.self_attn((hidden, None))
+            layer.mlp.gate((None, None, experts))
+            layer.mlp(hidden)
+        return scores
+
+    actor = SimpleNamespace(actor_model=model, compute_log_probs=compute)
+    runtime = SimpleNamespace(actor=actor, parallel_dims=SimpleNamespace(dp_size=1, dp_rank=0), device="cpu")
+    base = tmp_path / "cp1"
+    for folder in (base, tmp_path / "replay"):
+        folder.mkdir()
+        batch, stats = check._fixed_batch(runtime, 1, folder, base, 384, uniform=True, compare_padding=True)
+        assert batch.sequences.shape == (4, 384)
+        assert stats["passed"] and not stats["padding"]["passed"]
+        assert stats["padding"]["over_0_2"] == 1 and stats["padding"]["target"] == 192
+        report = json.loads((folder / "padding.json").read_text())
+        trace = report["padded_vs_unpadded"]
+        assert trace["0.attention"]["first_row_query"] == [2, 191 % (388 // degree)]
+        assert trace["0.experts"]["changed_at_worst_query"]
+        # For CP2 and CP4 the last replica is at 385 in the masked suffix.
+        assert trace["0.experts"]["changed_tokens"] == max(1, degree - 1)
+        if degree == 1:
+            assert trace["0.hash"]["changed_tokens"] == 0
+        else:
+            # The fake collective repeats shard zero. Its first incorrect hash
+            # must occur exactly at the original CP boundary.
+            assert trace["0.hash"]["first_row_query"] == [0, 384 // degree]
+        assert not layer.mlp.gate._forward_hooks
+    assert all(not item["changed_tokens"] for item in report["vs_cp1"].values())
 
 
 def test_diagnostics_include_passing_and_failing_tensors():

@@ -18,6 +18,13 @@ Use `CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384` for a uniform-length control. Check
 `gradient_diagnostics` in each CP2/4 summary for module norm ratios, cosine similarities and sign flips
 over all gradients. The pass criteria are unchanged.
 
+Add `CP_COMPARE_PADDING=1` to that uniform control for a training-only comparison on models with
+up to four layers and input lengths up to 512. Each mesh repeats its forward with four masked
+positions appended to the same tokens. Only the original batch is updated. Each `padding.json`
+reports the worst valid response position and layer differences in Engram hashes, attention outputs,
+expert sets and MLP outputs. CP2/4 also compare their unpadded traces with CP1 in `vs_cp1`.
+These additional diagnostics do not affect the verdict.
+
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 
