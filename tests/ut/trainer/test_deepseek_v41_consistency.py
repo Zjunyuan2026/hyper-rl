@@ -42,6 +42,18 @@ def test_global_rows(cp):
     assert data["action_mask"][:, 1:].sum() == 8108
 
 
+def test_long_context_fixture():
+    """Changing context length keeps the completions and valid-token counts aligned."""
+    long = check._fixture(8, 4097)
+    prefix = 4097 - 256
+    assert long["advantages"].shape == (32, 4096)
+    assert long["action_mask"].sum() == 8108
+    assert not long["action_mask"][:, :prefix].any()
+    assert torch.equal(long["sequences"][:4, :prefix], long["sequences"][:1, :prefix].expand(4, -1))
+    with pytest.raises(ValueError, match="CP_SEQUENCE_LENGTH"):
+        check._fixture(8, 256)
+
+
 class _Head(torch.nn.Module):
     def __init__(self):
         super().__init__()

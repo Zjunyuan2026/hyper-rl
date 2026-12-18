@@ -10,6 +10,42 @@
 
 从仓库根目录执行。训练和推理轮流使用同一组设备。启动参数依次为 **训练 DP、训练 TP、推理 DP、推理 TP**。训练 DP × TP × CP = 推理 DP × TP = 可见设备数。EP 复用训练设备。
 
+### 40 层 Flash 缩放模型与单机 16 卡验证
+
+以 [DeepSeek-V4.1-Flash 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json) 为输入，调用 HyperParallel 的裁剪接口。只构建文本主干，使用固定种子随机初始化，关闭视觉与 MTP，移除原始量化标记。保留全部 40 层、三段压缩比例、KV 和索引共享位置、第 20 层候选池（2048 块）、Top6 路由与官方词表。Engram 每个哈希桶基数独立设为 65536，可通过 `--bucket-base` 调整。专家激活比例和哈希冲突率随裁剪变化，不能用该模型评估预训练模型的回答质量。
+
+| 方案 | 隐藏维度 | MoE 中间维度 | 注意力头 / 索引头 | 路由专家 | 参数量 | 满足维度整除的 TP |
+|---|---:|---:|---:|---:|---:|---|
+| D4 | 1280 | 576 | 16 / 8 | 96 | 94.93 亿 | 1、2、4、8 |
+| D8 | 640 | 288 | 8 / 4 | 48 | 14.55 亿 | 1、2、4 |
+
+在已安装仓库依赖和配套 HyperParallel 的环境中，从仓库根目录运行。已有原始模型元数据时直接设置 `SOURCE` 并跳过下载。离线机器可从联网机器复制这四个文件。模型构建仅需在一台内存充足的机器上运行一次，不要用 torchrun 启动。先用 D8 走通流程，切换 D4 时设置 `DIVISOR=4` 并重新执行从设置 `PAIR` 开始的步骤。
+
+```bash
+export SOURCE=/home/rl/models/DeepSeek/DeepSeek-V4.1-Flash DIVISOR=8
+hf download deepseek-ai/DeepSeek-V4.1-Flash config.json tokenizer.json tokenizer_config.json chat_template.jinja --local-dir "$SOURCE"
+export PAIR="/home/rl/models/DeepSeek/DeepSeek-V41-40L-D$DIVISOR"
+python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --source "$SOURCE" --divisor "$DIVISOR"
+python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --source "$SOURCE" --divisor "$DIVISOR" --output "$PAIR"
+```
+
+省略 `--output` 只生成临时 Engram 资源并统计 meta 参数量。正式构建拒绝覆盖现有目录，输出 `hf/`、`vllm/` 和含输入摘要的 `manifest.json`。每个分片按训练权重名称映射后回读核验，冻结的 Engram 表按 BF16 比较。D4 单份 BF16 参数约 19 GB，两份权重约 38 GB，构建还需要临时空间及主机内存。训练引擎加载、推理加载和显存峰值均需在目标 A3 上另行验证。
+
+下面假设同一容器可见 16 个逻辑设备。保持推理 DP16、TP1，逐条运行，先确认预检，再运行两步训练。若冷启动耗时或内存不足，先检查日志和资源。训练 TP 大于 1 时当前实现要求开启 EP，下面的 TP 对照两侧固定 EP16。各组使用相同的全局 16 条提示。只读模型目录可复用，日志目录需要可写。
+
+```bash
+export HF_MODEL="$PAIR/hf" VLLM_MODEL="$PAIR/vllm" TRAIN_DATA=/home/rl/datasets/gsm8k-6400-500/train.parquet LOG_DIR="/home/rl/results/dsv41_d$DIVISOR" RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh GLOBAL_PROMPTS=16 STEPS=2 ASCEND_RT_VISIBLE_DEVICES="$(seq -s, 0 15)"
+PREFLIGHT_ONLY=1 MODE=reward_fixture CP=1 EP=1 bash "$RUN" 16 1 16 1
+MODE=reward_fixture CP=1 EP=1 bash "$RUN" 16 1 16 1
+MODE=reward_fixture CP=1 EP=16 bash "$RUN" 16 1 16 1
+MODE=reward_fixture CP=1 EP=16 bash "$RUN" 4 4 16 1
+MODE=reward_fixture CP=2 EP=16 bash "$RUN" 2 4 16 1
+MODE=cp_consistency CP_SEQUENCE_LENGTH=385 CP=1 EP=1 bash "$RUN" 16 1 16 1
+MODE=cp_consistency CP_SEQUENCE_LENGTH=4097 CP=1 EP=1 bash "$RUN" 16 1 16 1
+```
+
+`reward_fixture` 验证训推流程，采样结果会变化。固定输入数值检查仅覆盖 TP1、EP1 下的 CP1/2/4。它跳过推理引擎，`CP_SEQUENCE_LENGTH` 控制合成输入总长度，默认 385，最后至多 256 个位置用于回答。4097 用来检查跨分片长前缀和非整除边界。D4 一轮检查仅 CP1 的三组 FP32 快照就可能接近 114 GB，运行前检查日志盘空间。按每次运行的 `summary.json` 和各组 `parameters/comparison.json` 判读结果。
+
 ### 4L4E 八卡训练 CP
 
 沿用下方 A3 环境要求。设置容器内的模型、数据和输出路径。源码与模型可以只读挂载，日志目录需要可写并支持符号链接。

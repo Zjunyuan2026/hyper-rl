@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
 import torch
 import torch.distributed as dist
 
+from hyper_rl.config.deepseek_v41 import checkpoint_text
 from hyper_rl.config.loader import load_config
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.trainer.build import _TrainerBuilder
@@ -50,20 +52,23 @@ def _configure(config, cp):
     return prompts
 
 
-def _fixture(prompts):
+def _fixture(prompts, length=385):
     """Generate four completions per shared prefix, including odd lengths and CP boundaries."""
+    prefix = length - 256
+    if prefix < 1:
+        raise ValueError("CP_SEQUENCE_LENGTH must leave room for a prompt and 256 response tokens")
     gen = torch.Generator().manual_seed(517)
-    ids = torch.randint(32, 4096, (prompts, 4, 385), generator=gen)
-    ids[:, :, :129] = ids[:, :1, :129].clone()
+    ids = torch.randint(32, 4096, (prompts, 4, length), generator=gen)
+    ids[:, :, :prefix] = ids[:, :1, :prefix].clone()
     ids = ids.flatten(0, 1)
     positions = torch.arange(ids.shape[1])
-    lengths = 385 - torch.arange(prompts).repeat_interleave(4) % 7
+    lengths = length - torch.arange(prompts).repeat_interleave(4) % 7
     mask = positions < lengths[:, None]
     rewards = torch.arange(4, dtype=torch.float32).repeat(prompts)
     advantages = (rewards - 1.5) / torch.arange(4, dtype=torch.float32).std()
     return dict(sequences=ids.masked_fill(~mask, 0), attention_mask=mask.long(),
-                action_mask=(mask & (positions >= 129)).long(), rewards=rewards,
-                advantages=advantages[:, None].expand(-1, 384).clone())
+                action_mask=(mask & (positions >= prefix)).long(), rewards=rewards,
+                advantages=advantages[:, None].expand(-1, length - 1).clone())
 
 
 def _experience(data, dp, rank, device):
@@ -84,10 +89,10 @@ def _gather(local, resources):
     return torch.cat(parts).cpu()
 
 
-def _fixed_batch(resources, prompts, folder, baseline):
+def _fixed_batch(resources, prompts, folder, baseline, length=385):
     source = baseline / "experience.pt"
     first = folder == baseline
-    data = _fixture(prompts) if first else torch.load(source, map_location="cpu", weights_only=True)
+    data = _fixture(prompts, length) if first else torch.load(source, map_location="cpu", weights_only=True)
     expected = data.pop("log_probs", None)
     dims = resources.parallel_dims
     batch = _experience(data, dims.dp_size, dims.dp_rank, resources.device)
@@ -177,18 +182,22 @@ def main() -> None:
     folder, base = root / f"cp{cp}", root / "cp1"
     config = load_config(config_path, [])
     prompts = _configure(config, cp)
+    length = int(os.environ.get("CP_SEQUENCE_LENGTH", "385"))
+    limit = checkpoint_text(config["model"]["weights_path"])["max_position_embeddings"]
+    if not 257 <= length <= limit:
+        raise ValueError(f"Expected 257 <= CP_SEQUENCE_LENGTH <= {limit}, got {length}")
     resources = _ActorOnly(config)
     try:
         comparison = _Comparison(resources.actor.actor_model, folder, None if cp == 1 else base, resources.device)
         comparison.initial()
-        batch, forward = _fixed_batch(resources, prompts, folder, base)
+        batch, forward = _fixed_batch(resources, prompts, folder, base, length)
         with comparison.observe():
             metrics = resources.actor.update(batch)
         comparison.finish()
         if dist.get_rank() == 0:
             reference = None if cp == 1 else json.loads((base / "summary.json").read_text())
             report = _report(metrics, forward, comparison.rows, reference)
-            report.update(cp=cp, dp=resources.parallel_dims.dp_size)
+            report.update(cp=cp, dp=resources.parallel_dims.dp_size, sequence_length=length)
             (folder / "summary.json").write_text(json.dumps(report, indent=2))
             print(f"[CP consistency] {report}", flush=True)
         dist.barrier()
