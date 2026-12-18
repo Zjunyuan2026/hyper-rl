@@ -164,7 +164,9 @@ def _validate_precision(train: Mapping, vllm: Mapping) -> None:
 
 def _validate_native_config(config: Mapping[str, Any]) -> None:
     """Require explicit consistency configuration before selecting unified CP or worker paths."""
-    if _mapping(_mapping(config, "train"), "accelerator").get("cp", 1) != 1:
+    # DS4.1 uses HP's native CSA2 training CP independently of rollout PCP.
+    if (_mapping(_mapping(config, "train"), "accelerator").get("cp", 1) != 1
+            and _mapping(config, "model").get("registry_name") != "deepseek_v41"):
         raise ValueError(
             "Hyper-RL invalid topology: cp=1 is required without explicit unified batch-invariant execution"
         )

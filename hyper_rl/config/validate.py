@@ -355,6 +355,11 @@ def _validate_model_scope(config: Mapping[str, Any], model: ModelRegistration) -
     if model.family == "qwen3_5":
         _validate_qwen3_5_scope(config, accelerator)
         return
+    if "consistency" not in config and accelerator.get("cp", 1) != 1:
+        if model.family != "deepseek_v41":
+            raise ValueError("Native training CP requires a DeepSeek-V4.1 checkpoint")
+        if config["train"].get("micro_batch_size") != 1:
+            raise ValueError("DeepSeek-V4.1 CP requires train.micro_batch_size=1")
     rollout = required_mapping(config, "rollout")
     vllm = optional_mapping(rollout, "vllm")
     if (rollout.get("engine") != "vllm" or vllm.get("deployment") != "colocated"

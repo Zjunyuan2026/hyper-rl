@@ -273,9 +273,12 @@ def _prepare_role_model(
             "DeepseekV41ForCausalLM" in model.config.architectures
             or "DeepseekV4ForCausalLM" in model.config.architectures):
         # V4(.1) consumes packed cu_seq_lens streams; RL batches stay dense here.
-        from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward  # pylint: disable=C0415
+        from hyper_rl.workers.adapters import deepseek_v41  # pylint: disable=C0415
 
-        bind_dense_batch_forward(model)
+        if "DeepseekV41ForCausalLM" in model.config.architectures and distributed_setup.mesh_context.cp_size > 1:
+            deepseek_v41.bind_context_parallel(model, distributed_setup.mesh_context)
+        else:
+            deepseek_v41.bind_dense_batch_forward(model)
     if token_log_probs_mode == "selected_chunked" or (token_log_probs_mode == "auto" and model_type == "qwen3_5_text"):
         # policy exports Actor, whose rollout imports this module during package initialization.
         from hyper_rl.workers.adapters.log_probs import bind_token_log_probs  # pylint: disable=C0415

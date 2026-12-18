@@ -24,10 +24,47 @@ sync state-dict names, and engram host state keep working unchanged.
 
 from __future__ import annotations
 
-from functools import wraps
+from functools import partial, wraps
 from typing import Any
 
 import torch
+
+
+def bind_context_parallel(model: torch.nn.Module, mesh: Any) -> None:
+    """Use the CP mesh already bound by HyperParallel to every CSA2 layer."""
+    from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime  # pylint: disable=C0415
+
+    contexts = [getattr(layer.self_attn, "cp_context", None) for layer in model.model.layers]
+    cp_mesh = getattr(contexts[0], "mesh", None) if contexts else None
+    if (cp_mesh is None or cp_mesh.size() != mesh.cp_size
+            or any(getattr(ctx, "mesh", None) is not cp_mesh for ctx in contexts)):
+        raise ValueError("DeepSeek-V4.1 requires all CSA2 layers to share the configured CP mesh")
+    model.unified_cp_mesh = cp_mesh
+    model.unified_sequence_multiple = mesh.cp_size * (mesh.tp_size if mesh.sequence_parallel else 1)
+    model.rl_prepare_cp_batch = partial(_prepare_cp_batch, DeepseekV41Runtime(include_image_sequence_start=False))
+
+
+def _prepare_cp_batch(runtime: Any, batch: dict[str, torch.Tensor], mask: torch.Tensor,
+                      context: Any) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Preserve the dense Actor's query coordinates through HP's single-document runtime."""
+    from hyper_parallel.data.parallel.batch_parallel import CPBatchSharder  # pylint: disable=C0415
+
+    if mask.shape[0] != 1 or not mask.shape[1]:
+        raise ValueError("DeepSeek-V4.1 CP requires one global document per forward")
+    valid = mask.bool()
+    has_gap = (valid[:, 1:] & ~valid[:, :-1]).any()
+    if not bool(valid[0, 0] & ~has_gap):
+        raise ValueError("DeepSeek-V4.1 CP requires a nonempty right-padded sequence")
+    # Keep the causal tail so even padding-only ranks enter all collectives.
+    # HP requires boundaries covering the entire aligned stream. Router and
+    # Actor loss masks exclude the tail without shifting any target coordinates.
+    batch["router_token_mask"] = valid
+    batch["cu_seq_lens"] = torch.tensor([0, mask.shape[1]], dtype=torch.long, device="cpu")
+    fields = frozenset(("input_ids", "labels", "router_token_mask"))
+    local = CPBatchSharder(context, token_fields=fields).shard(batch)
+    inputs = runtime.build(batch=local, parallel_context=context)
+    inputs["router_token_mask"] = local["router_token_mask"]
+    return local, inputs
 
 
 def _dense_rows_to_packed(sequences: torch.Tensor, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -111,4 +148,4 @@ def bind_dense_batch_forward(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-__all__ = ["bind_dense_batch_forward"]
+__all__ = ["bind_context_parallel", "bind_dense_batch_forward"]

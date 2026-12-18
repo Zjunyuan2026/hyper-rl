@@ -117,6 +117,8 @@ train:
     min_gradient_norm: 0.0
     require_mixed_rewards: false
   accelerator:
+    # For training CP on the same 8 devices set (dp_shard, cp) to (4, 2) or (2, 4).
+    # Keep the native vLLM rollout topology unchanged.
     dp_replicate: 1
     dp_shard: 8
     tp: 1
@@ -174,6 +176,7 @@ train:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+        main_kv_comm: all_to_all_v
   - match: '*.mlp.forward'
     when: ep
     region_dispatch: false
