@@ -134,13 +134,14 @@ MODE=cp_consistency CP_ENGRAM_PROBE=3,3,19,229 CP_COMPARE_PADDING=0 CP_NO_PADDIN
 MODE=cp_attention CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
 ```
 
-此模式适用于第 0 层使用非压缩滑窗注意力的 V4.1 减层模型。固定无 Padding 输入，序列长度需在 257 到 512 之间且能被 4 整除。脚本依次运行 CP1、CP2、CP4。每组校验初始权重，执行一次普通前向和两次带探针的前向。它不运行 rollout、反向传播或优化器更新。
+脚本自动读取第 0 层的压缩比，支持纯滑窗以及压缩比为 1 或 2 的 CSA2。固定无 Padding 输入，序列长度需在 257 到 512 之间且能被 4 整除。脚本依次运行 CP1、CP2、CP4。每组校验初始权重，执行一次普通前向和两次带探针的前向。它不运行 rollout、反向传播或优化器更新。
 
 直接查看日志中的 `[CP attention]` 和本轮目录的 `attention_comparison.json`。各组的 `diagnosis` 优先报告重复性或探针干扰，再报告 KV 传输异常，最后列出相对 CP1 最早有差异的观测点。若 CP1 自身不稳定，其他组的比较也应暂停解读。
 
 - `transport` 按全局位置逐项核对各分片收到的 KV 和同组发送前的 KV。相邻分片重复接收的滑窗位置会分别检查。
-- `stages` 记录输入、位置编码、投影、RoPE、注意力与输出投影的变动数、最大绝对差及全局坐标。坐标采用从零开始的样本行号和序列位置。
-- `sparse_changes_with_matched_q_kv` 统计 Q 和可见窗口全部 KV 均相同、注意力输出却不同的查询。该指标本身不能区分掩码、算子实现和舍入差异。
+- 压缩层的 `compressed_transport` 单独核对发送前与接收后的压缩 KV，兼容完整汇聚和前缀传输。`topk` 比较每个查询选择的全局压缩键索引，忽略末尾补齐的空槽。
+- `stages` 记录输入、位置编码、投影、RoPE、注意力与输出投影的变动数、最大绝对差及全局坐标。坐标采用从零开始的样本行号和序列位置。压缩层的 `compressed_latent`、`compressed_rope`、`compressed_received` 和 `compressed_transport` 使用全局压缩键编号。
+- `sparse_changes_with_matched_q_kv` 统计 Q、滑窗内 KV、Top-K 索引及所选压缩 KV 均相同、注意力输出却不同的查询。该指标本身不能区分掩码、算子实现和舍入差异。
 - `fp32_samples` 使用 HyperParallel 的 CPU FP32 参考实现，对每个分片的首尾位置和注意力输出差异最大的位置做抽样对照。比较各组与各自参考值的偏差，以及两组参考值之间的偏差。
 
 临时张量随启动脚本退出清理。重复性或 KV 传输检查失败时，脚本写出汇总后返回非零状态。普通浮点差异仅作定位，训练精度仍需使用 `cp_consistency` 验收。

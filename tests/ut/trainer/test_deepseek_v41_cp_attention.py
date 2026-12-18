@@ -23,18 +23,21 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
-    CompressedSparseAttention2Module, SharedCompressedAttentionState,
+    CompressedSparseAttention2Module, SharedCompressedAttentionState, _apply_v41_rope,
 )
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressor import CSA2Compressor
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.cp_compressed_sparse_attention2 import (
     CPCompressedSparseAttention2,
 )
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import CSA2Indexer
 from tests.st import _deepseek_v41_cp_attention as probe
 
 
-def _module():
+def _module(ratio=0):
     block = nn.Module()
-    block.config = SimpleNamespace(o_groups=2, qk_rope_head_dim=2)
-    block.layer_idx = block.compress_ratio = 0
+    block.config = SimpleNamespace(o_groups=2, qk_rope_head_dim=2, hidden_size=8, head_dim=4, rms_norm_eps=1e-6)
+    block.layer_idx = 0
+    block.compress_ratio = ratio
     block.num_heads = 2
     block.num_key_value_groups = 1
     block.head_dim = 4
@@ -50,14 +53,20 @@ def _module():
     block.kv_norm = nn.LayerNorm(4)
     block.o_a_proj = nn.Linear(4, 8, bias=False)
     block.o_b_proj = nn.Linear(8, 8, bias=False)
+    if ratio:
+        block.is_kv_source = block.is_index_source = True
+        block.kv_source_layer_idx = block.index_source_layer_idx = 0
+        block.compressor = CSA2Compressor(block.config, ratio, apply_rope=_apply_v41_rope)
+        vars(block.config).update(index_n_heads=2, index_head_dim=4, index_topk=32,
+                                  q_lora_rank=4, v41_kv_source_layer_ids=[0])
+        block.indexer = CSA2Indexer(config=block.config, compress_ratio=ratio, apply_rope=_apply_v41_rope)
     return block.eval()
 
 
 @torch.no_grad()
-def _sample(module, cp, rank):
-    block = (CompressedSparseAttention2Module if cp == 1 else CPCompressedSparseAttention2)(deepcopy(module))
-    length = 16
-    hidden = torch.arange(length * 8).float().cos().reshape(1, length, 8)
+def _sample(module, cp, rank, prefix=False, length=16):
+    block = (CompressedSparseAttention2Module if cp == 1 else CPCompressedSparseAttention2)(module)
+    hidden = torch.arange(length * 8).float().cos().reshape(1, length, 8).to(module.kv_proj.weight.dtype)
     position = torch.arange(length).view(1, -1)
     angle = position.unsqueeze(-1).float()
     cos, sin = angle.cos(), angle.sin()
@@ -76,10 +85,25 @@ def _sample(module, cp, rank):
         block.cp_context = SimpleNamespace(size=cp, rank=rank)
         block.exchange_raw = exchange
 
+    if module.compress_ratio:
+        chunks = list(zip(hidden.chunk(cp, 1), cos.chunk(cp, 1), sin.chunk(cp, 1)))
+        compressed = [block.compressor(x, (c, s)) for x, c, s in chunks]
+        main = torch.cat([rotated for _, rotated in compressed], dim=1)
+        keys = torch.cat([block.indexer._project_index_key(latent, c, s, None, None)
+                          for (latent, _), (_, c, s) in zip(compressed, chunks)], dim=1)
+        if prefix:
+            main = main[:, :local.stop // module.compress_ratio]
+        block.main_kv_comm = "all_to_all_v" if prefix else "all_gather"
+        block.exchange_main = lambda *args: SimpleNamespace(wait=lambda: main)
+        block.launch_bank = lambda *args: SimpleNamespace(wait=lambda: main)
+        if cp > 1:
+            block.indexer.prepare_key = lambda *args, **kwargs: keys
+
     def forward(batch):
-        return block(hidden[:, local], position_embeddings={"main": (cos[:, local], sin[:, local])},
-                     position_ids=position[:, local], attention_mask=None,
-                     shared_attention_state=SharedCompressedAttentionState())[0]
+        state = SharedCompressedAttentionState()
+        rope = cos[:, local], sin[:, local]
+        return block(hidden[:, local], position_embeddings={"main": rope, "compress": rope},
+                     position_ids=position[:, local], attention_mask=None, shared_attention_state=state)[0]
 
     expected = forward(None)
     before = block._run_sparse_attention
@@ -93,11 +117,12 @@ def _sample(module, cp, rank):
 
 
 @pytest.fixture
-def archive(tmp_path):
+def archive(tmp_path, request):
     """Write traces for all meshes using an actual HP forward and a window larger than a shard."""
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(2)
-        module = _module()
+        ratio, prefix = getattr(request, "param", (0, False))
+        module = _module(ratio)
     for cp in (1, 2, 4):
         folder = tmp_path / f"cp{cp}"
         (folder / "parameters").mkdir(parents=True)
@@ -105,10 +130,11 @@ def archive(tmp_path):
         (folder / "parameters/comparison.json").write_text(json.dumps(
             dict(phase="initial", passed=True)))
         for rank in range(cp):
-            torch.save(_sample(module, cp, rank), probe._row_file(folder, 0, rank))
+            torch.save(_sample(module, cp, rank, prefix), probe._row_file(folder, 0, rank))
     return tmp_path
 
 
+@pytest.mark.parametrize("archive", [(0, False), (1, False), (2, False), (1, True), (2, True)], indirect=True)
 def test_report(archive):
     """Trace every token once per projection and count duplicate received halo keys separately."""
     probe._summarize(archive, archive)
@@ -124,6 +150,53 @@ def test_report(archive):
         assert report["stages"]["attention_output"]["max_abs"] < 1e-5
         assert report["fp32_samples"]["cp_vs_own_fp32"]["max_abs"] < 1e-5
         assert report["fp32_samples"]["cp_vs_own_fp32"]["count"] >= 2 * cp
+        if report["compress_ratio"]:
+            assert report["stages"]["compressed_rope"]["compared"] == 16 // report["compress_ratio"]
+            assert report["stages"]["topk"]["compared"] == 16
+            assert report["compressed_transport"]["changed"] == 0
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_bfloat16_compressed_fixture(ratio):
+    """Exercise the 384-token probe, including the first incomplete compressed group."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        module = _module(ratio).bfloat16()
+    module.sliding_window = 128
+    module.indexer.index_topk = 512
+    ref = _sample(module, 1, 0, length=384)
+    for cp in (2, 4):
+        shards = [_sample(module, cp, rank, prefix=True, length=384) for rank in range(cp)]
+        report = dict(stages={}, unstable=[], matched_q_kv=0, sparse_changes_with_matched_q_kv=0)
+        probe._check_row(report, 0, ref, shards)
+        assert report["transport"]["changed"] == report["compressed_transport"]["changed"] == 0
+        assert report["stages"]["topk"]["changed"] == 0
+        assert report["fp32_samples"]["cp_vs_own_fp32"]["max_abs"] < .05
+
+
+@pytest.mark.parametrize("archive", [(2, True)], indirect=True)
+def test_corrupt_compressed_bank_and_topk(archive):
+    """A corrupted received key and a changed selection have distinct diagnoses."""
+    folder = archive / "cp2"
+    row = probe._read(folder, 0, 1)
+    row["compressed_received"][0, 0] += 1.
+    torch.save(row, probe._row_file(folder, 0, 1))
+    folder = archive / "cp4"
+    row = probe._read(folder, 0, 1)
+    row["topk"][0, 0] = -1
+    torch.save(row, probe._row_file(folder, 0, 1))
+    with pytest.raises(AssertionError, match="transport"):
+        probe._summarize(archive, archive)
+    result = json.loads((archive / "attention_comparison.json").read_text())
+    assert result["cp2"]["diagnosis"] == "compressed_kv_transport_mismatch"
+    assert result["cp2"]["compressed_transport"]["first"] == [0, 0]
+    assert result["cp4"]["compressed_transport"]["changed"] == 0
+    assert result["cp4"]["stages"]["topk"]["first"] == [0, 4]
+    assert result["cp4"]["matched_q_kv"] < 16
+    row["topk"][0, 0] = 2
+    torch.save(row, probe._row_file(folder, 0, 1))
+    with pytest.raises(ValueError, match="noncausal"):
+        probe._analyze(archive, 4)
 
 
 def test_corrupt_halo_and_repeat(archive):

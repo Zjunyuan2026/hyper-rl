@@ -56,8 +56,8 @@ difference from CP1 gives the residual at HC, Key, WKV and global gradient scope
 `removed_energy_fraction` is the signed fractional decrease in squared error, including cross terms.
 Rounding can affect this estimate. It does not measure the effect of removing a token from training.
 
-For a V4.1 model with uncompressed sliding-window attention in layer zero, trace all three meshes
-in a single forward-only run. The fixed unpadded length must be divisible by four and within 257–512.
+Trace all three meshes in one forward-only run. The probe detects layer-zero sliding-window attention
+and CSA2 compression ratios 1 and 2. The fixed unpadded length must be divisible by four and within 257–512.
 
 ```bash
 MODE=cp_attention CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
@@ -66,8 +66,11 @@ MODE=cp_attention CP_SEQUENCE_LENGTH=384 GLOBAL_PROMPTS=8 CP=1 EP=1 bash example
 Each mesh checks initial weights and runs one ordinary and two traced Actor scoring passes.
 Read `[CP attention]` and `attention_comparison.json` for repeatability, the earliest observed difference
 from CP1, and received KV compared with actual sender values, including overlapping window positions.
-Coordinates use zero-based global row and token positions. `sparse_changes_with_matched_q_kv` counts
-changed attention outputs with identical queries and visible KV. Mask handling and kernel rounding
+Coordinates use zero-based global rows and token positions. Compressed KV stages use global compressed
+key IDs. `compressed_transport` checks the received full or prefix bank against its senders. `topk`
+compares global selections per query, ignoring trailing padding. `sparse_changes_with_matched_q_kv`
+counts changed outputs with identical queries, raw windows, selected IDs and selected compressed KV.
+Mask handling and kernel rounding
 can both affect this count. `fp32_samples` compares both meshes with HP's CPU reference at each
 shard's first, last and worst attention positions. Temporary tensors are removed on launcher exit.
 Repeat or transport failures return a nonzero status after writing the report. Numerical differences

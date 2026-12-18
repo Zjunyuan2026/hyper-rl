@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Trace the first uncompressed CSA2 layer on fixed, unpadded CP1/2/4 Actor inputs."""
+"""Trace the first CSA2 layer on fixed, unpadded CP1/2/4 Actor inputs."""
 
 from __future__ import annotations
 
@@ -35,9 +35,14 @@ from hyper_rl.config.loader import load_config
 from tests.st._deepseek_v41_cp_consistency import _ActorOnly, _Comparison, _configure, _experience, _fixture
 
 
-_STAGES = ("position", "attention_input", "cos", "sin", "kv_proj", "kv_norm", "kv_rope",
-           "q_a_proj", "q_a_norm", "q_b_proj", "q_rope", "kv_received", "sparse_attention",
-           "inverse_rope", "o_a_proj", "attention_output")
+_INPUTS = ("position", "attention_input", "cos", "sin", "kv_proj", "kv_norm", "kv_rope",
+           "q_a_proj", "q_a_norm", "q_b_proj", "q_rope", "kv_received")
+_COMPRESSED = ("compressed_latent", "compressed_rope", "compressed_received", "topk")
+_OUTPUTS = ("sparse_attention", "inverse_rope", "o_a_proj", "attention_output")
+
+
+def _stages(row):
+    return _INPUTS + (_COMPRESSED if row["ratio"] else ()) + _OUTPUTS
 
 
 class _Projection(TorchFunctionMode):
@@ -56,16 +61,15 @@ class _Projection(TorchFunctionMode):
 @contextmanager
 def _observe(attention):
     """Scope hooks to one score pass, preserving HP computation and communication order."""
-    if attention.compress_ratio:
-        raise ValueError("The layer-0 attention probe requires an uncompressed sliding-window layer")
     rows = []
     raw = attention._project_raw_kv
+    compress = attention.compress_key_value
     sparse = attention._run_sparse_attention
     project = attention._project_output
 
     def begin(module, args, kwargs):
         hidden = args[0] if args else kwargs["hidden_states"]
-        rows.append({"attention_input": hidden[0].detach().clone(),
+        rows.append({"ratio": int(attention.compress_ratio), "attention_input": hidden[0].detach().clone(),
                      "position": kwargs["position_ids"].reshape(-1, 1).detach().clone()})
 
     def save(module, args, output, *, key):
@@ -77,8 +81,19 @@ def _observe(attention):
                         kv_rope=result[0, 0].detach().clone())
         return result
 
+    def capture_compressed(*args, **kwargs):
+        latent, rotated = compress(*args, **kwargs)
+        if rotated is not None:
+            rows[-1].update(compressed_latent=latent[0].detach().clone(),
+                            compressed_rope=rotated[0].detach().clone())
+        return latent, rotated
+
     def capture_sparse(*args, **kwargs):
         query, bank = args[:2]
+        if attention.compress_ratio:
+            main, selected = args[2:4]
+            rows[-1].update(compressed_received=main[0].detach().clone(), main_offset=int(args[9]),
+                            topk=selected[0].reshape(query.shape[2], -1).detach().clone())
         rows[-1].update(q_rope=query[0].transpose(0, 1).flatten(1).detach().clone(),
                         kv_received=bank[0, 0].detach().clone(), query_offset=int(args[4]),
                         global_length=int(args[5]), raw_offset=int(args[8]), window=int(attention.sliding_window),
@@ -104,6 +119,8 @@ def _observe(attention):
             stack.callback(getattr(attention, name).register_forward_hook(partial(save, key=name)).remove)
         stack.callback(attention.o_b_proj.register_forward_pre_hook(grouped).remove)
         stack.callback(attention.register_forward_hook(finish).remove)
+        if attention.compress_ratio:
+            stack.enter_context(patch.object(attention, "compress_key_value", capture_compressed))
         for name, hook in (("_project_raw_kv", capture_raw), ("_run_sparse_attention", capture_sparse),
                            ("_project_output", capture_project)):
             stack.enter_context(patch.object(attention, name, hook))
@@ -116,10 +133,10 @@ def _capture(actor, attention, batch):
     if len(rows) != len(batch.sequences):
         raise ValueError(f"Expected one layer-0 call per document, got {len(rows)} for {len(batch.sequences)}")
     for row in rows:
-        missing = set(_STAGES) - row.keys()
+        missing = set(_stages(row)) - row.keys()
         if missing:
             raise ValueError(f"Missing CSA2 observations {sorted(missing)}")
-        for key in (*_STAGES, "sinks"):
+        for key in (*_stages(row), "sinks"):
             row[key] = row[key].cpu()
     return scores, rows
 
@@ -147,11 +164,14 @@ def _worker(config_path, scratch, cp):
         initial.initial()
         batch = _experience(_fixture(prompts, length, uniform=True), dims.dp_size, dims.dp_rank, resources.device)
         attention = model.model.layers[0].self_attn
+        if dist.get_rank() == 0:
+            print(f"[CP attention] CP{cp} layer=0 ratio={attention.compress_ratio} "
+                  f"window={attention.sliding_window} fused={attention.use_fused_ops}", flush=True)
         native = actor.compute_log_probs(batch).detach().cpu()
         scores, rows = _capture(actor, attention, batch)
         repeated, again = _capture(actor, attention, batch)
         for local, (row, other) in enumerate(zip(rows, again)):
-            row["repeat_changes"] = [key for key in _STAGES if not torch.equal(row[key], other[key])]
+            row["repeat_changes"] = [key for key in _stages(row) if not torch.equal(row[key], other[key])]
             row["scores_repeat"] = torch.equal(scores[local], repeated[local])
             row["scores_native"] = torch.equal(scores[local], native[local])
             row["tokens"] = batch.sequences[local].detach().cpu().clone()
@@ -187,24 +207,31 @@ def _read(folder, index, rank):
     return torch.load(_row_file(folder, index, rank), weights_only=True, map_location="cpu")
 
 
-def _fp32(row, bank, indices):
-    """Evaluate selected global queries against a full bank with the pinned HP reference."""
-    ids = build_sliding_window_indices(1, len(bank), row["window"], bank.device)[:, indices]
+def _fp32(row, indices):
+    """Evaluate absolute query positions against the actual received raw and compressed banks."""
+    bank = row["kv_received"]
+    ids = build_sliding_window_indices(1, row["global_length"], row["window"], bank.device)[:, indices]
+    ids = torch.where(ids >= 0, ids - row["raw_offset"], -1)
     local = indices - row["query_offset"]
+    if row["ratio"]:
+        selected = row["topk"][local].long()
+        main_ids = torch.where(selected >= 0, selected - row["main_offset"] + len(bank), -1)
+        ids = torch.cat((ids, main_ids.unsqueeze(0)), dim=-1)
+        bank = torch.cat((bank, row["compressed_received"]))
     query = row["q_rope"][local].reshape(1, len(local), -1, bank.shape[-1]).transpose(1, 2)
     result = reference_sparse_attention(query.float(), bank[None, None].float(), ids, row["sinks"].float(),
                                         row["scale"])
     return result[0].flatten(1)
 
 
-def _spot_check(report, index, row, ref, sent, start, end):
+def _spot_check(report, index, row, ref, start, end):
     """Use the same positions for both FP32 evaluations, even when CP boundaries differ."""
     output = row["sparse_attention"]
     expected = ref["sparse_attention"][start:end]
     worst = int((output.float() - expected.float()).abs().amax(1).argmax())
     indices = torch.tensor(sorted({start, end - 1, start + worst}))
-    current = _fp32(row, sent, indices)
-    base = _fp32(ref, ref["kv_rope"], indices)
+    current = _fp32(row, indices)
+    base = _fp32(ref, indices)
     checks = report.setdefault("fp32_samples", {})
     for key, delta in (("cp_vs_own_fp32", output[indices - start].float() - current),
                        ("cp1_vs_own_fp32", expected[indices - start].float() - base),
@@ -218,6 +245,35 @@ def _spot_check(report, index, row, ref, sent, start, end):
             stats.update(max_abs=float(errors.max()), worst=[index, int(indices[errors.argmax()])])
 
 
+def _check_compressed(report, index, row, ref, sent, owner_start, start, end):
+    """Compare compressed blocks in key coordinates and selection in global query coordinates."""
+    stages = report["stages"]
+    for key in ("compressed_latent", "compressed_rope"):
+        target = ref[key][owner_start:owner_start + len(row[key])]
+        _record(stages, key, row[key], target, index, owner_start)
+    offset = row["main_offset"]
+    received = row["compressed_received"]
+    stop = offset + len(received)
+    if offset < 0 or stop > len(sent) or ref["main_offset"] != 0:
+        raise ValueError(f"Invalid compressed KV range at row {index}, query {start}")
+    _record(report, "compressed_transport", received, sent[offset:stop], index, offset)
+    changed = _record(stages, "compressed_received", received,
+                      ref["compressed_received"][offset:stop], index, offset)
+    selected = row["topk"].long()
+    expected = ref["topk"][start:end].long()
+    valid = selected >= 0
+    upper = torch.arange(start + 1, end + 1)[:, None] // row["ratio"]
+    if (valid & ((selected < offset) | (selected >= stop) | (selected >= upper))).any():
+        raise ValueError(f"Out-of-range or noncausal compressed key at row {index}, query range [{start}, {end})")
+    # The prefix bank may use fewer slots than CP1. Padding carries no visibility.
+    width = max(selected.shape[1], expected.shape[1])
+    different = _record(stages, "topk", torch.nn.functional.pad(selected, (0, width - selected.shape[1]), value=-1),
+                        torch.nn.functional.pad(expected, (0, width - expected.shape[1]), value=-1), index, start)
+    used = torch.zeros_like(valid)
+    used[valid] = changed[selected[valid] - offset]
+    return different | used.any(1)
+
+
 def _check_row(report, index, ref, shards):
     """Match every received KV against both its actual sender and the CP1 reference."""
     length = len(ref["tokens"])
@@ -225,6 +281,15 @@ def _check_row(report, index, ref, shards):
     sent = torch.cat([item["kv_rope"] for item in shards])
     if len(sent) != length:
         raise ValueError("Incomplete sequence of projected KV rows")
+    ratio = ref["ratio"]
+    report["compress_ratio"] = ratio
+    if any(item["ratio"] != ratio for item in shards):
+        raise ValueError("Compression ratio differs from CP1")
+    owner_start = 0
+    if ratio:
+        compressed = torch.cat([item["compressed_rope"] for item in shards])
+        if len(compressed) != length // ratio or len(ref["compressed_received"]) != len(compressed):
+            raise ValueError("Incomplete compressed KV bank")
     for rank, row in enumerate(shards):
         start = rank * size
         end = start + size
@@ -243,17 +308,20 @@ def _check_row(report, index, ref, shards):
         report["fused"] = row["fused"]
         _record(report, "transport", row["kv_received"], sent[raw:stop], index, raw)
         masks = {}
-        for key in _STAGES:
+        for key in _INPUTS + _OUTPUTS:
             left, right = (raw, stop) if key == "kv_received" else (start, end)
             masks[key] = _record(report["stages"], key, row[key], ref[key][left:right], index, left)
         # A changed key affects all subsequent queries whose causal window includes it.
         prefix = torch.nn.functional.pad(masks["kv_received"].long().cumsum(0), (1, 0))
         ends = torch.arange(start + 1, end + 1)
         affected = prefix[ends - raw] != prefix[(ends - row["window"]).clamp_min(0) - raw]
+        if ratio:
+            affected |= _check_compressed(report, index, row, ref, compressed, owner_start, start, end)
+            owner_start += len(row["compressed_rope"])
         same = ~masks["q_rope"] & ~affected
         report["matched_q_kv"] += int(same.sum())
         report["sparse_changes_with_matched_q_kv"] += int((same & masks["sparse_attention"]).sum())
-        _spot_check(report, index, row, ref, sent, start, end)
+        _spot_check(report, index, row, ref, start, end)
 
 
 def _analyze(scratch, cp):
@@ -270,11 +338,14 @@ def _analyze(scratch, cp):
         ref = _read(base, index, 0)
         shards = [ref] if cp == 1 else [_read(folder, index, rank) for rank in range(cp)]
         _check_row(report, index, ref, shards)
-    report["first_difference"] = next((key for key in _STAGES if report["stages"][key]["changed"]), None)
+    stages = report["stages"]
+    report["first_difference"] = next((key for key in _stages(ref) if stages[key]["changed"]), None)
     if report["unstable"]:
         verdict = "repeat_or_instrumentation_mismatch"
     elif report["transport"]["changed"]:
         verdict = "kv_transport_mismatch"
+    elif report.get("compressed_transport", {}).get("changed"):
+        verdict = "compressed_kv_transport_mismatch"
     else:
         verdict = report["first_difference"] or "exact"
     report["diagnosis"] = verdict
@@ -290,6 +361,9 @@ def _summarize(scratch, output):
         print(f"[CP attention] CP{cp} diagnosis={report['diagnosis']} unstable={len(report['unstable'])} "
               f"KV_transport_changes={report['transport']['changed']} matched_Q_KV={report['matched_q_kv']} "
               f"sparse_changes_with_matched_Q_KV={report['sparse_changes_with_matched_q_kv']}", flush=True)
+        if report["compress_ratio"]:
+            print(f"[CP attention] CP{cp} ratio={report['compress_ratio']} "
+                  f"compressed_transport={report['compressed_transport']} topk={report['stages']['topk']}", flush=True)
         print(f"[CP attention] CP{cp} fused={report['fused']} FP32 samples={report['fp32_samples']}", flush=True)
         for stage, values in report["stages"].items():
             if values["changed"]:
@@ -297,7 +371,8 @@ def _summarize(scratch, output):
     path = output / "attention_comparison.json"
     path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print(f"[CP attention] report={path}", flush=True)
-    if any(case["unstable"] or case["transport"]["changed"] for case in results.values()):
+    if any(case["unstable"] or case["transport"]["changed"] or case.get("compressed_transport", {}).get("changed")
+           for case in results.values()):
         raise AssertionError("Repeat, instrumentation or KV transport check failed. See attention_comparison.json")
 
 
