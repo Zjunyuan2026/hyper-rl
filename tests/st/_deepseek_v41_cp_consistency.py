@@ -32,6 +32,7 @@ from hyper_rl.config.loader import load_config
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.trainer.build import _TrainerBuilder
 from tests.st._context_parallel_gradients import ParameterGradientComparison, _errors
+from tests.st._deepseek_v41_route_replay import TrainingRoutes, capture_cp1
 
 
 class _ActorOnly(_TrainerBuilder):
@@ -181,7 +182,8 @@ def _compare_trace(actual, reference, worst):
     return result
 
 
-def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=False, compare_padding=False):
+def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=False, compare_padding=False,
+                 routes=None):
     source = baseline / "experience.pt"
     first = folder == baseline
     data = (_fixture(prompts, length, uniform=uniform) if first
@@ -189,7 +191,19 @@ def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=Fa
     expected = data.pop("log_probs", None)
     dims = resources.parallel_dims
     batch = _experience(data, dims.dp_size, dims.dp_rank, resources.device)
-    if compare_padding:
+    route_file = baseline / "routes.pt"
+    if routes is not None and not first:
+        ids = torch.load(route_file, map_location="cpu", weights_only=True)
+        if ids.shape[:2] != data["sequences"].shape:
+            raise ValueError("CP1 routes must match the global fixture")
+        batch = routes.bind(batch, ids.chunk(dims.dp_size)[dims.dp_rank])
+    if routes is not None and first:
+        scores, local_ids = capture_cp1(resources.actor, batch)
+        current = _gather(scores, resources)
+        ids = _gather(local_ids, resources)
+        if dist.get_rank() == 0:
+            torch.save(ids, route_file)
+    elif compare_padding:
         current, trace = _traced_forward(resources, batch, length)
         padded, padded_trace = _traced_forward(resources, _pad_batch(batch), length)
     else:
@@ -202,6 +216,8 @@ def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=Fa
         if dist.get_rank() == 0:
             torch.save(dict(data, log_probs=current), source)
         batch = _experience(data, dims.dp_size, dims.dp_rank, resources.device)
+        if routes is not None:
+            batch = routes.bind(batch, local_ids.cpu())
     valid = data["action_mask"][:, 1:].bool()
     forward = _positions((current - expected).abs(), valid)
     forward["tokens"] = int(valid.sum())
@@ -317,12 +333,33 @@ def _report(metrics, forward, rows, reference):
             "update_norm": update_norm, "errors": errors, "largest_mismatches": worst}
 
 
+def _route_summary(cases):
+    """Keep the native verdict and the controlled replay verdict visible side by side."""
+    result = {}
+    for case in cases[1:]:
+        key = f"cp{case['cp']}"
+        label = "replay" if case.get("routes", {}).get("mode") == "replay" else "native"
+        result.setdefault(key, {})[label] = {
+            "passed": case["passed"], "mae": case["forward"]["mae"], "max_abs": case["forward"]["max_abs"],
+            "gradient_relative_l2": case["errors"]["gradient_relative_l2"],
+            "updated_relative_l2": case["errors"]["updated_relative_l2"],
+            "failed_gradients": case["gradient_diagnostics"]["all"]["failed_tensors"],
+        }
+        if label == "replay":
+            result[key][label]["overridden_sets"] = case["routes"]["forward"]["overridden_sets"]
+    return result
+
+
 def main() -> None:
-    """Run a single mesh and let CP4 publish the aggregate verdict."""
-    config_path, output, degree = sys.argv[1:]
-    cp = int(degree)
+    """Run a single mesh and publish the aggregate verdict after the last control."""
+    config_path, output, run = sys.argv[1:]
+    control = os.environ.get("CP_ROUTE_REPLAY", "0") == "1"
+    runs = ("1", "2", "4") + (("2_replay", "4_replay") if control else ())
+    if run not in runs:
+        raise ValueError(f"Unexpected CP case {run}, expected one of {runs}")
+    cp = int(run.split("_")[0])
     root = Path(output)
-    folder, base = root / f"cp{cp}", root / "cp1"
+    folder, base = root / f"cp{run}", root / "cp1"
     config = load_config(config_path, [])
     prompts = _configure(config, cp)
     length = int(os.environ.get("CP_SEQUENCE_LENGTH", "385"))
@@ -333,6 +370,8 @@ def main() -> None:
     if paired not in ("0", "1"):
         raise ValueError("CP_COMPARE_PADDING must be 0 or 1")
     compare_padding = paired == "1"
+    if control and (uniform != "1" or compare_padding or config["train"]["micro_batch_size"] != 1):
+        raise ValueError("CP_ROUTE_REPLAY requires CP_NO_PADDING=1, CP_COMPARE_PADDING=0 and micro_batch_size=1")
     spec = checkpoint_text(config["model"]["weights_path"])
     if compare_padding and (uniform != "1" or spec["num_hidden_layers"] > 4 or length > 512):
         raise ValueError("CP_COMPARE_PADDING requires CP_NO_PADDING=1 and a short (<=512) model test (<=4 layers)")
@@ -340,28 +379,40 @@ def main() -> None:
     if not 257 <= length <= limit:
         raise ValueError(f"Expected 257 <= CP_SEQUENCE_LENGTH <= {limit}, got {length}")
     resources = _ActorOnly(config)
+    routes = None
     try:
+        if control and (cp == 1 or run.endswith("_replay")):
+            routes = TrainingRoutes(resources.actor, cp)
         comparison = _Comparison(resources.actor.actor_model, folder, None if cp == 1 else base, resources.device)
         comparison.initial()
         batch, forward = _fixed_batch(resources, prompts, folder, base, length, uniform=uniform == "1",
-                                      compare_padding=compare_padding)
+                                      compare_padding=compare_padding, routes=routes)
         with comparison.observe():
             metrics = resources.actor.update(batch)
         comparison.finish()
+        route_stats = routes.report(resources.device) if routes is not None else None
         if dist.get_rank() == 0:
             reference = None if cp == 1 else json.loads((base / "summary.json").read_text())
             report = _report(metrics, forward, comparison.rows, reference)
             report.update(cp=cp, dp=resources.parallel_dims.dp_size, sequence_length=length, no_padding=uniform == "1")
+            if control:
+                report["routes"] = route_stats or {"mode": "native"}
             (folder / "summary.json").write_text(json.dumps(report, indent=2))
             print(f"[CP consistency] {report}", flush=True)
         dist.barrier()
-        if cp == 4:
-            cases = [json.loads((root / f"cp{n}/summary.json").read_text()) for n in (1, 2, 4)]
+        if run == runs[-1]:
+            cases = [json.loads((root / f"cp{n}/summary.json").read_text()) for n in runs]
             if dist.get_rank() == 0:
                 (root / "summary.json").write_text(json.dumps(cases, indent=2))
+                if control:
+                    summary = _route_summary(cases)
+                    (root / "route_comparison.json").write_text(json.dumps(summary, indent=2))
+                    print(f"[CP route comparison] {summary}", flush=True)
             if not all(case["passed"] for case in cases):
                 raise AssertionError(f"CP consistency failed. See {root}/summary.json")
     finally:
+        if routes is not None:
+            routes.close()
         dist.destroy_process_group()
 
 

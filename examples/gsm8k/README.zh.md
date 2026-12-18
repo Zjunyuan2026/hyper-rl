@@ -96,6 +96,20 @@ MODE=cp_consistency CP_SEQUENCE_LENGTH=384 CP_NO_PADDING=1 CP_COMPARE_PADDING=1 
 
 CP2/4 的 `summary.json` 中，`gradient_diagnostics.indexer.norm_ratio` 表示该模块梯度范数与 CP1 之比，配合 `cosine` 区分倍数偏移与方向差异。`sign_flips` 统计双侧非零、符号相反的元素，`flips_ref_ge_1e_5` 仅计参考梯度绝对值至少为 1e-5 的翻转。统计覆盖所有被比较的梯度，包含通过的张量。以上字段仅用于诊断，不改变验收标准。
 
+### 固定 CP1 专家路由的训练侧对照
+
+使用同一份权重、相同输入和相同精度阈值，依次运行 CP1、原生 CP2/4、回放 CP2/4。每组都从初始权重开始，独立更新一步。该诊断只运行 Actor，无需启动 vLLM 或配置 `train.router_replay.mode`。
+
+```bash
+MODE=cp_consistency CP_ROUTE_REPLAY=1 CP_COMPARE_PADDING=0 CP_NO_PADDING=1 CP_SEQUENCE_LENGTH=384 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+```
+
+回放要求 TP1、EP1、微批大小 1 和可被 4 整除的等长输入。单独开启 `CP_ROUTE_REPLAY=1` 时，脚本默认使用 384 个有效 token。Padding 对照需另行运行。
+
+CP1 记录每个输入位置的专家编号及顺序，保存到 `cp1/routes.pt`，并核对原生训练路由。回放先按 DP 分配样本，再按 CP 分配连续的输入位置。只固定专家编号，当前 Router 分数决定组合权重。HyperRL 的微批作用域覆盖概率计算、训练前向和反向重算。各组 `summary.json` 的 `routes` 记录检查结果，缺少调用或实际编号不符时会报错。
+
+查看本次报告目录下的 `route_comparison.json` 或日志中的 `[CP route comparison]`。分别比较同一 CP 度下 `native` 和 `replay` 的 LogProb、梯度、更新量误差。`overridden_sets` 统计回放前向中实际替换的 token 与层的组合数，忽略专家顺序。前层已回放，因此该计数可能与独立原生运行不同。若回放显著降低偏差，说明专家选择变化放大了误差，仍需单独评估剩余偏差。任一组超差都会在五组报告写完后返回非零状态。原生组验收结果独立保留。
+
 ### 单独检查训推差异
 
 `reward_fixture` 保留真实采样，使用固定奖励。训练更新前，Actor 在同一批采样结果上重算 LogProb，只比较有效回答 token。已有日志可直接在对应的 `LOG_DIR` 下查看，无需重新训练。
