@@ -52,6 +52,25 @@ def test_long_context_fixture():
     assert torch.equal(long["sequences"][:4, :prefix], long["sequences"][:1, :prefix].expand(4, -1))
     with pytest.raises(ValueError, match="CP_SEQUENCE_LENGTH"):
         check._fixture(8, 256)
+    aligned = check._fixture(8, 384, uniform=True)
+    assert aligned["attention_mask"].all()
+    assert aligned["action_mask"].sum() == 32 * 256
+
+
+def test_diagnostics_include_passing_and_failing_tensors():
+    """A coherent scale change and a sign inversion have different signatures."""
+    comparison = object.__new__(check._Comparison)
+    comparison.rows = [{"name": "a.indexer.weight"}, {"name": "b.engram.weight"}]
+    for index, ratio in enumerate((2., -1.)):
+        ref = torch.tensor([1., -1e-8, 0.])
+        comparison.rows[index]["gradient"] = comparison._compare_gradient(index, ratio * ref, ref)
+    result = check._gradient_diagnostics(comparison.rows)
+    assert result["indexer"]["norm_ratio"] == 2
+    assert result["indexer"]["cosine"] == 1
+    assert result["engram"]["cosine"] == -1
+    assert result["all"]["sign_flips"] == 2
+    assert result["all"]["flips_ref_ge_1e_5"] == 1
+    assert result["all"]["elements"] == 6
 
 
 class _Head(torch.nn.Module):
@@ -96,5 +115,7 @@ def test_fixed_update(tmp_path, monkeypatch):
             reference = report
         elif case == "scaled":
             assert report["errors"]["gradient_relative_l2"] == pytest.approx(.5)
+        elif case == "same":
+            assert report["gradient_diagnostics"]["all"]["elements"] == model.weight.numel()
         elif case == "skipped":
             assert not report["checks"]["updated"]

@@ -19,14 +19,13 @@
 | D4 | 1280 | 576 | 16 / 8 | 96 | 94.93 亿 | 1、2、4、8 |
 | D8 | 640 | 288 | 8 / 4 | 48 | 14.55 亿 | 1、2、4 |
 
-在已安装仓库依赖和配套 HyperParallel 的环境中，从仓库根目录运行。已有原始模型元数据时直接设置 `SOURCE` 并跳过下载。离线机器可从联网机器复制这四个文件。模型构建仅需在一台内存充足的机器上运行一次，不要用 torchrun 启动。先用 D8 走通流程，切换 D4 时设置 `DIVISOR=4` 并重新执行从设置 `PAIR` 开始的步骤。
+仓库已包含[官方配置、tokenizer、模板和许可证](assets/DeepSeek-V4.1-Flash/)。拉取代码后即可离线构建，无需下载权重或传输压缩包。可用 `--source` 指定其他本地原始元数据目录。请从仓库根目录使用配套 HyperParallel，在内存充足的机器上用单个 Python 进程构建。先用 D8 走通流程，切换 D4 时设置 `DIVISOR=4` 并重新执行从设置 `PAIR` 开始的步骤。
 
 ```bash
-export SOURCE=/home/rl/models/DeepSeek/DeepSeek-V4.1-Flash DIVISOR=8
-hf download deepseek-ai/DeepSeek-V4.1-Flash config.json tokenizer.json tokenizer_config.json chat_template.jinja --local-dir "$SOURCE"
+export DIVISOR=8 HF_HUB_OFFLINE=1
 export PAIR="/home/rl/models/DeepSeek/DeepSeek-V41-40L-D$DIVISOR"
-python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --source "$SOURCE" --divisor "$DIVISOR"
-python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --source "$SOURCE" --divisor "$DIVISOR" --output "$PAIR"
+python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --divisor "$DIVISOR"
+python -m examples.gsm8k.scripts.prepare_deepseek_v41_model --divisor "$DIVISOR" --output "$PAIR"
 ```
 
 省略 `--output` 只生成临时 Engram 资源并统计 meta 参数量。正式构建拒绝覆盖现有目录，输出 `hf/`、`vllm/` 和含输入摘要的 `manifest.json`。每个分片按训练权重名称映射后回读核验，冻结的 Engram 表按 BF16 比较。D4 单份 BF16 参数约 19 GB，两份权重约 38 GB，构建还需要临时空间及主机内存。训练引擎加载、推理加载和显存峰值均需在目标 A3 上另行验证。
@@ -82,6 +81,17 @@ CP2 和 CP4 直接重放上述数据。该测试用于定位训练侧数值偏�
 默认诊断阈值为有效 token LogProb 平均绝对误差 ≤ 0.01、最大绝对误差 ≤ 0.2。Loss 使用 2% 相对或 1e-4 绝对容差。
 梯度范数、梯度和更新量的全局 L2 允许约 2% 偏差。梯度还按参数检查相对 L2 和最大误差（2%、5%，绝对余量 1e-7）。
 逐参数更新量偏差只用于定位。数值超差时仍会完成三组比较并返回非零状态。初始化、通信或执行失败会提前退出。
+
+Indexer 的 KL 辅助损失独立注入梯度，HP 默认对本地查询取均值。训练 CP 适配将系数乘以本地查询长度与整条有效序列长度之比，并排除右侧填充查询，使各分片梯度之和与 CP1 使用相同分母。此修正只应用于启用了 Indexer KL 的训练微批次。
+
+先使用原来的 385 长度重跑。再比较同为 384 长度的两组输入，第二组去除全部右侧填充，用于排查边界影响。两组有效 token 数不同，分别与各自的 CP1 比较。
+
+```bash
+MODE=cp_consistency CP_SEQUENCE_LENGTH=384 CP_NO_PADDING=0 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+MODE=cp_consistency CP_SEQUENCE_LENGTH=384 CP_NO_PADDING=1 CP=1 EP=1 GLOBAL_PROMPTS=8 bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+```
+
+CP2/4 的 `summary.json` 中，`gradient_diagnostics.indexer.norm_ratio` 表示该模块梯度范数与 CP1 之比，配合 `cosine` 区分倍数偏移与方向差异。`sign_flips` 统计双侧非零、符号相反的元素，`flips_ref_ge_1e_5` 仅计参考梯度绝对值至少为 1e-5 的翻转。统计覆盖所有被比较的梯度，包含通过的张量。以上字段仅用于诊断，不改变验收标准。
 
 ### 本地单元测试
 

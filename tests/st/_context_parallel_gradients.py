@@ -143,6 +143,14 @@ class ParameterGradientComparison:
                     'max_abs': float((actual_float - expected_float).abs().max()),
                     'exact': torch.equal(value, expected),
                     'passed': finite and torch.allclose(actual_float, expected_float, atol=.002, rtol=.02)}
+        result = self._compare_gradient(index, value, expected)
+        result.update(shape=list(value.shape), dtype=str(value.dtype))
+        if not result['passed']:
+            torch.save(value, self.output / path)
+        return result
+
+    def _compare_gradient(self, index: int, value: torch.Tensor, expected: torch.Tensor) -> dict:
+        """Compare complete gradients while the reference is already resident."""
         if value.ndim == 3 and '.experts.' in self.rows[index]['name']:
             parts = [_errors(part, target) for part, target in zip(value, expected)]
             result = {**_combine_errors(parts), 'experts': parts}
@@ -157,9 +165,6 @@ class ParameterGradientComparison:
             result = {**_combine_errors(list(parts.values())), 'projections': parts}
         else:
             result = _errors(value, expected)
-        result.update(shape=list(value.shape), dtype=str(value.dtype))
-        if not result['passed']:
-            torch.save(value, self.output / path)
         return result
 
     def initial(self) -> None:

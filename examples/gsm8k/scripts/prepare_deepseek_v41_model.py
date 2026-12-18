@@ -41,6 +41,7 @@ _SCALED = ("hidden_size", "moe_intermediate_size", "num_attention_heads", "q_lor
 _ROLES = ("kv_source_layer_ids", "index_source_layer_ids", "engram_layer_ids", "candidate_source_layer_id",
           "candidate_topk_blocks", "candidate_block_size")
 _TOKENIZER = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja")
+_DEFAULT_SOURCE = Path(__file__).resolve().parents[1] / "assets" / "DeepSeek-V4.1-Flash"
 
 
 def _write(path, data):
@@ -187,7 +188,7 @@ def _build(source, root, output, options, report):
     del model
     _normalize_head(hf)
     for directory in (hf, rollout):
-        for name in _TOKENIZER:
+        for name in (*_TOKENIZER, "LICENSE"):
             if (source / name).is_file():
                 shutil.copyfile(source / name, directory / name)
     report["verified_tensors"] = _convert(hf, rollout)
@@ -197,7 +198,7 @@ def _build(source, root, output, options, report):
 def main() -> None:
     """Plan or export one new pair without touching existing checkpoints."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--source", type=Path, default=_DEFAULT_SOURCE, help="Local Flash metadata (bundled by default)")
     parser.add_argument("--output", type=Path, help="Omit for a meta-device preflight only")
     parser.add_argument("--divisor", type=int, choices=(4, 8), default=4)
     parser.add_argument("--bucket-base", type=int, default=65536)

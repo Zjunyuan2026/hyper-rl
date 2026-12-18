@@ -52,7 +52,7 @@ def _configure(config, cp):
     return prompts
 
 
-def _fixture(prompts, length=385):
+def _fixture(prompts, length=385, *, uniform=False):
     """Generate four completions per shared prefix, including odd lengths and CP boundaries."""
     prefix = length - 256
     if prefix < 1:
@@ -62,7 +62,9 @@ def _fixture(prompts, length=385):
     ids[:, :, :prefix] = ids[:, :1, :prefix].clone()
     ids = ids.flatten(0, 1)
     positions = torch.arange(ids.shape[1])
-    lengths = length - torch.arange(prompts).repeat_interleave(4) % 7
+    lengths = torch.full((prompts * 4,), length)
+    if not uniform:
+        lengths -= torch.arange(prompts).repeat_interleave(4) % 7
     mask = positions < lengths[:, None]
     rewards = torch.arange(4, dtype=torch.float32).repeat(prompts)
     advantages = (rewards - 1.5) / torch.arange(4, dtype=torch.float32).std()
@@ -89,10 +91,11 @@ def _gather(local, resources):
     return torch.cat(parts).cpu()
 
 
-def _fixed_batch(resources, prompts, folder, baseline, length=385):
+def _fixed_batch(resources, prompts, folder, baseline, length=385, *, uniform=False):
     source = baseline / "experience.pt"
     first = folder == baseline
-    data = _fixture(prompts, length) if first else torch.load(source, map_location="cpu", weights_only=True)
+    data = (_fixture(prompts, length, uniform=uniform) if first
+            else torch.load(source, map_location="cpu", weights_only=True))
     expected = data.pop("log_probs", None)
     dims = resources.parallel_dims
     batch = _experience(data, dims.dp_size, dims.dp_rank, resources.device)
@@ -116,6 +119,17 @@ def _fixed_batch(resources, prompts, folder, baseline, length=385):
 
 class _Comparison(ParameterGradientComparison):
     """Record all differences before deciding whether the numerical checks passed."""
+
+    def _compare_gradient(self, index, value, expected):
+        result = super()._compare_gradient(index, value, expected)
+        # Include passing tensors too. Bound scratch memory for large embeddings.
+        flips = strong = 0
+        for actual, ref in zip(value.flatten().split(1 << 20), expected.flatten().split(1 << 20)):
+            changed = ((actual < 0) & (ref > 0)) | ((actual > 0) & (ref < 0))
+            flips += int(changed.sum())
+            strong += int((changed & (ref.abs() >= 1e-5)).sum())
+        result.update(elements=value.numel(), sign_flips=flips, flips_ref_ge_1e_5=strong)
+        return result
 
     def _check(self, phase):
         if phase == "initial":
@@ -147,6 +161,30 @@ class _Comparison(ParameterGradientComparison):
         super().initial()
 
 
+def _gradient_diagnostics(rows):
+    """Separate scale changes from rotation using complete logical gradient norms."""
+    groups = {}
+    for row in rows:
+        name = row["name"]
+        module = next((key for key in ("indexer", "engram", "compressor", "mlp") if f".{key}." in name), "other")
+        for group in ("all", module):
+            groups.setdefault(group, []).append(row["gradient"])
+    report = {}
+    for group, parts in groups.items():
+        ref, actual, diff = (math.hypot(*(part[key] for part in parts))
+                             for key in ("reference_norm", "actual_norm", "difference_norm"))
+        dot = (actual ** 2 + ref ** 2 - diff ** 2) / 2
+        report[group] = {
+            "reference_norm": ref, "actual_norm": actual, "difference_norm": diff,
+            "norm_ratio": actual / ref if ref else None,
+            "relative_l2": diff / ref if ref else None,
+            "cosine": max(-1., min(1., dot / (actual * ref))) if actual and ref else None,
+            "failed_tensors": sum(not part["passed"] for part in parts),
+            **{key: sum(part[key] for part in parts) for key in ("elements", "sign_flips", "flips_ref_ge_1e_5")},
+        }
+    return report
+
+
 def _report(metrics, forward, rows, reference):
     values = {key: getattr(metrics, key) for key in
               ("policy_loss", "kl_loss", "total_loss", "gradient_norm", "valid_tokens", "optimizer_steps")}
@@ -171,6 +209,7 @@ def _report(metrics, forward, rows, reference):
             ) if not row[phase]["passed"]][:5]
         checks["per_parameter_gradient"] = not worst["gradient"]
     return {"passed": all(checks.values()), "checks": checks, "metrics": values, "forward": forward,
+            "gradient_diagnostics": _gradient_diagnostics(rows) if reference is not None else {},
             "update_norm": update_norm, "errors": errors, "largest_mismatches": worst}
 
 
@@ -183,6 +222,9 @@ def main() -> None:
     config = load_config(config_path, [])
     prompts = _configure(config, cp)
     length = int(os.environ.get("CP_SEQUENCE_LENGTH", "385"))
+    uniform = os.environ.get("CP_NO_PADDING", "0")
+    if uniform not in ("0", "1") or (uniform == "1" and length % 4):
+        raise ValueError("CP_NO_PADDING must be 0 or 1 and requires a multiple of 4 when enabled")
     limit = checkpoint_text(config["model"]["weights_path"])["max_position_embeddings"]
     if not 257 <= length <= limit:
         raise ValueError(f"Expected 257 <= CP_SEQUENCE_LENGTH <= {limit}, got {length}")
@@ -190,14 +232,14 @@ def main() -> None:
     try:
         comparison = _Comparison(resources.actor.actor_model, folder, None if cp == 1 else base, resources.device)
         comparison.initial()
-        batch, forward = _fixed_batch(resources, prompts, folder, base, length)
+        batch, forward = _fixed_batch(resources, prompts, folder, base, length, uniform=uniform == "1")
         with comparison.observe():
             metrics = resources.actor.update(batch)
         comparison.finish()
         if dist.get_rank() == 0:
             reference = None if cp == 1 else json.loads((base / "summary.json").read_text())
             report = _report(metrics, forward, comparison.rows, reference)
-            report.update(cp=cp, dp=resources.parallel_dims.dp_size, sequence_length=length)
+            report.update(cp=cp, dp=resources.parallel_dims.dp_size, sequence_length=length, no_padding=uniform == "1")
             (folder / "summary.json").write_text(json.dumps(report, indent=2))
             print(f"[CP consistency] {report}", flush=True)
         dist.barrier()
