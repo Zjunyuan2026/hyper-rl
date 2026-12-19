@@ -23,7 +23,10 @@ import pytest
 import torch
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import CSA2IndexerOutput
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import (
+    CSA2Indexer,
+    CSA2IndexerOutput,
+)
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer_kl_loss import (
     shared_compressed_indexer_kl_loss,
 )
@@ -158,6 +161,26 @@ def test_cp_rejects_missing_attention_mesh() -> None:
     """Never silently use CP1 attention for sharded queries."""
     with pytest.raises(ValueError, match="CSA2"):
         _role(2, 0, bound=False)
+
+
+def test_tp_cp_indexer_selection() -> None:
+    """TP score reduction can return a leaf tensor. Only discrete selection may drop gradients."""
+    model = _TinyModel(SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0))
+    config = SimpleNamespace(index_n_heads=2, index_head_dim=4, index_topk=2, v41_kv_source_layer_ids=[],
+                             q_lora_rank=4, hidden_size=4, v41_candidate_source_layer_id=0,
+                             v41_candidate_topk_blocks=1, v41_candidate_block_size=2)
+    model.indexer = CSA2Indexer(config=config, compress_ratio=2, apply_rope=lambda x, *_: x)
+    model.model.layers[0].self_attn.indexer = model.indexer
+    mesh = SimpleNamespace(cp_size=2, tp_size=2, ep_size=2, sequence_parallel=False)
+    _prepare_role_model(model, SimpleNamespace(mesh_context=mesh), "dense", 0)
+
+    def reduce_sum(scores):
+        return scores.detach().requires_grad_(scores.requires_grad)
+
+    hidden = torch.ones(1, 8, 4)
+    key = torch.ones(1, 4, 4, requires_grad=True)
+    out = model.indexer(hidden, hidden, None, (None, None), index_key=key, reduce_sum=reduce_sum)
+    assert out.index_query.requires_grad and out.merge_weight.requires_grad and out.index_key is key
 
 
 @pytest.mark.parametrize("size", [2, 4])

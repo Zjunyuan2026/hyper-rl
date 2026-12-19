@@ -24,6 +24,17 @@ from typing import Any
 import torch
 
 
+def _bind_tp_indexer_selection(model: torch.nn.Module) -> None:
+    """Keep CSA2's in-place mask off the TP collective's autograd leaf."""
+    # pylint: disable=import-outside-toplevel
+    from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import CSA2Indexer
+
+    for module in model.modules():
+        if isinstance(module, CSA2Indexer) and "_select_indices" not in vars(module):
+            # Only selection returns integer IDs. The projections still feed the differentiable Indexer KL.
+            module._select_indices = torch.no_grad()(module._select_indices)  # pylint: disable=protected-access
+
+
 def bind_context_parallel(model: torch.nn.Module, mesh: Any) -> None:
     """Use the CP mesh already bound by HyperParallel to every CSA2 layer."""
     from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime  # pylint: disable=C0415
@@ -33,6 +44,8 @@ def bind_context_parallel(model: torch.nn.Module, mesh: Any) -> None:
     if (cp_mesh is None or cp_mesh.size() != mesh.cp_size
             or any(getattr(ctx, "mesh", None) is not cp_mesh for ctx in contexts)):
         raise ValueError("DeepSeek-V4.1 requires all CSA2 layers to share the configured CP mesh")
+    if mesh.tp_size > 1:
+        _bind_tp_indexer_selection(model)
     model.unified_cp_mesh = cp_mesh
     model.unified_sequence_multiple = mesh.cp_size * (mesh.tp_size if mesh.sequence_parallel or mesh.ep_size > 1 else 1)
     model.rl_prepare_cp_batch = partial(_prepare_cp_batch, DeepseekV41Runtime(include_image_sequence_start=False))
@@ -129,12 +142,7 @@ def bind_dense_batch_forward(model: torch.nn.Module, *, sequence_multiple: int =
     if getattr(model, "model", None) is None:
         raise ValueError("Dense batch adaptation requires a causal-LM backbone")
     if sequence_multiple > 1 and "DeepseekV41ForCausalLM" in architectures:
-        # CSA2 masks TP-reduced scores in place. Only the discrete selection
-        # returns integer IDs; projections and auxiliary losses still need autograd.
-        for module in model.modules():
-            if any(cls.__name__ == "CSA2Indexer" for cls in type(module).__mro__):
-                # Hyper-Parallel exposes no public hook for just the discrete selection.
-                module._select_indices = torch.no_grad()(module._select_indices)  # pylint: disable=protected-access
+        _bind_tp_indexer_selection(model)
     original_forward = model.forward
 
     @wraps(original_forward)
