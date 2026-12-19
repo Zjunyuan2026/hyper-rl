@@ -61,8 +61,10 @@ def test_cp_recipe(tmp_path: Path, cp: int, pcp: int, monkeypatch: pytest.Monkey
     engine = build_vllm_engine(config["rollout"], resolve_model(config["model"]))
     command = engine._server_command("127.0.0.1", 18501)
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
     env = engine._server_environment("0,1,2,3,4,5,6,7")
     assert env["VLLM_USE_V2_MODEL_RUNNER"] == ("1" if pcp > 1 else "0")
+    assert env["VLLM_MOE_SKIP_PADDING"] == ("0" if pcp > 1 else "1")
     assert command[command.index("--data-parallel-size") + 1] == str(8 // pcp)
     assert command[command.index("--tensor-parallel-size") + 1] == "1"
     if pcp > 1:

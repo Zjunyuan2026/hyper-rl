@@ -40,6 +40,8 @@ Independent samples only test functionality. Use `MODE=train` for real GSM8K rew
 Use the same environment and keep training at DP8/TP1/CP1. Run rollout DP8/PCP1, DP4/PCP2 and DP2/PCP4 at TP1.
 `PCP` sets `rollout.vllm.context_parallel_size` and defaults to 1. Larger values use native vLLM-Ascend prefill
 context parallelism with the V2 model runner and DCP1. The image must support DeepSeek V4.1 PCP and shared Engram storage.
+With PCP enabled, HyperRL sets `VLLM_MOE_SKIP_PADDING=0` only in the rollout server. This computes extra padded rows
+to avoid applying a local mask to router logits gathered across DP and PCP in vLLM-Ascend 0.30.
 
 ```bash
 (for pcp in 1 2 4; do CP=1 PCP=$pcp EP=1 PREFLIGHT_ONLY=0 GLOBAL_PROMPTS=8 STEPS=2 MODE=reward_fixture bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 "$((8/pcp))" 1 || exit $?; done)

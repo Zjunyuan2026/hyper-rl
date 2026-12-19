@@ -1011,9 +1011,13 @@ class VLLMGenerationEngine:
             raise ValueError("Unified Level 3 conflicts with inherited VLLM_BATCH_INVARIANT=1")
         server_environment = os.environ.copy()
         configure_inference_cpu_threads(server_environment)
-        if (int(self._config.get("context_parallel_size", 1)) > 1
-                or (self._config.get("enable_return_routed_experts") and uses_v2_router_capture())):
+        pcp_enabled = int(self._config.get("context_parallel_size", 1)) > 1
+        if pcp_enabled or (self._config.get("enable_return_routed_experts") and uses_v2_router_capture()):
             server_environment["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+        if pcp_enabled and self._rollout_model.family == "deepseek_v41":
+            # Ascend 0.30 gathers router logits across DP and PCP, but MRV2's
+            # skip-padding mask still describes local rows. Route padded rows too.
+            server_environment["VLLM_MOE_SKIP_PADDING"] = "0"
         for variable in _DISTRIBUTED_ENVIRONMENT_VARIABLES:
             server_environment.pop(variable, None)
         server_environment.pop("HYPER_RL_CONSISTENCY_PROFILE", None)

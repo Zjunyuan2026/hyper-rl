@@ -24,6 +24,7 @@
 
 使用相同环境变量，固定训练 DP8、TP1、CP1，依次运行推理 DP8/PCP1、DP4/PCP2、DP2/PCP4，推理 TP 均为 1。
 `PCP` 默认 1，对应 `rollout.vllm.context_parallel_size`。PCP 大于 1 时使用 vLLM-Ascend 原生预填充上下文并行和 V2 模型运行器，DCP 保持 1。需要镜像支持 DeepSeek V4.1 的原生 PCP 和 Engram 共享内存。
+PCP 大于 1 时，HyperRL 仅在推理进程中设置 `VLLM_MOE_SKIP_PADDING=0`。这会额外计算填充行，避免 vLLM-Ascend 0.30 将本地掩码应用到跨 DP 和 PCP 汇聚的路由分数上。
 
 ```bash
 (for pcp in 1 2 4; do CP=1 PCP=$pcp EP=1 PREFLIGHT_ONLY=0 GLOBAL_PROMPTS=8 STEPS=2 MODE=reward_fixture bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 "$((8/pcp))" 1 || exit $?; done)
