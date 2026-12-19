@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CPU checks for the DS4.1 Actor boundary using HP's actual sharder and packed runtime."""
+"""CPU checks for independent DS4.1 training CP and native rollout PCP."""
 
 from contextlib import nullcontext
 import json
@@ -30,17 +30,21 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.loader import load_config
 from hyper_rl.config.validate import validate_config
+from hyper_rl.rollout.vllm import build_vllm_engine
 from hyper_rl.workers.actor import Actor
 from hyper_rl.workers.adapters.deepseek_v41 import bind_context_parallel
-from hyper_rl.workers.engine.model import _prepare_role_model
+from hyper_rl.workers.engine.model import _prepare_role_model, resolve_model
 from tests.support.repo_paths import repo_root
 
 
-@pytest.mark.parametrize("size", [2, 4])
-def test_training_cp_recipe(tmp_path: Path, size: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep all eight native rollout replicas while changing the training mesh."""
+@pytest.mark.parametrize("cp,pcp", [(2, 1), (4, 1), (1, 2), (2, 4)])
+def test_cp_recipe(tmp_path: Path, cp: int, pcp: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep eight devices while choosing training and inference context sizes independently."""
     path = repo_root(__file__) / "examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
-    config = load_config(str(path), [f"--train.accelerator.dp_shard={8 // size}", f"--train.accelerator.cp={size}"])
+    config = load_config(str(path), [
+        f"--train.accelerator.dp_shard={8 // cp}", f"--train.accelerator.cp={cp}",
+        f"--rollout.vllm.data_parallel_size={8 // pcp}", f"--rollout.vllm.context_parallel_size={pcp}",
+    ])
     (tmp_path / "config.json").write_text(json.dumps({
         "architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "n_routed_experts": 4,
         "num_hidden_layers": 4, "num_experts_per_tok": 2,
@@ -54,11 +58,25 @@ def test_training_cp_recipe(tmp_path: Path, size: int, monkeypatch: pytest.Monke
     algorithm = build_algorithm(config["algorithm"])
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: SimpleNamespace(type="npu"))
     validate_config(config, algorithm)
-    assert config["rollout"]["vllm"].get("context_parallel_size", 1) == 1
-    config["rollout"]["vllm"]["context_parallel_size"] = 2
-    with pytest.raises(ValueError, match="Inference PCP"):
+    engine = build_vllm_engine(config["rollout"], resolve_model(config["model"]))
+    command = engine._server_command("127.0.0.1", 18501)
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    env = engine._server_environment("0,1,2,3,4,5,6,7")
+    assert env["VLLM_USE_V2_MODEL_RUNNER"] == ("1" if pcp > 1 else "0")
+    assert command[command.index("--data-parallel-size") + 1] == str(8 // pcp)
+    assert command[command.index("--tensor-parallel-size") + 1] == "1"
+    if pcp > 1:
+        assert command[command.index("--prefill-context-parallel-size") + 1] == str(pcp)
+        assert command[command.index("--decode-context-parallel-size") + 1] == "1"
+        options = json.loads(command[command.index("--additional-config") + 1])
+        assert options["enable_pcp_embedding_lmhead_weight_sharding"] is False
+        assert options["enable_pcp_o_proj_weight_sharding"] is False
+    else:
+        assert "--prefill-context-parallel-size" not in command
+    config["rollout"]["vllm"]["data_parallel_size"] *= 2
+    with pytest.raises(ValueError, match="devices must match"):
         validate_config(config, algorithm)
-    config["rollout"]["vllm"]["context_parallel_size"] = 1
+    config["rollout"]["vllm"]["data_parallel_size"] = 8 // pcp
     config["train"]["micro_batch_size"] = 2
     with pytest.raises(ValueError, match="micro_batch_size=1"):
         validate_config(config, algorithm)

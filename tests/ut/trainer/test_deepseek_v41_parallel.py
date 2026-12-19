@@ -133,6 +133,12 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "8 rollout shards"):
             validate_deepseek_v41_parallel(self.config, str(self.root))
         self.assertFalse(engram_config({"data_parallel_size": 1})["dp_shared_memory"])
+        self.vllm.update(data_parallel_size=1, context_parallel_size=2)
+        with self.assertRaisesRegex(ValueError, "dp_shared_memory=true"):
+            validate_deepseek_v41_parallel(self.config, str(self.root))
+        del self.vllm["engram_config"]
+        self.assertTrue(engram_config(self.vllm)["dp_shared_memory"])
+        validate_deepseek_v41_parallel(self.config, str(self.root))
 
     def test_native_launch_uses_checkpoint_dimensions(self):
         """Derive the native launch plan from a non-default checkpoint."""

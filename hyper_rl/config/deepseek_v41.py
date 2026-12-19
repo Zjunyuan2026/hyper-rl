@@ -45,10 +45,13 @@ def checkpoint_text(path: str | Path) -> dict[str, Any]:
 
 def engram_config(vllm: Mapping[str, Any]) -> dict[str, Any]:
     """Use the same Engram shard layout for preflight and native vLLM."""
-    dp = vllm.get("data_parallel_size", 1)
-    options = {"cpu_offload": True, "dp_shared_memory": dp > 1, **(vllm.get("engram_config") or {})}
-    if dp == 1 and options["dp_shared_memory"]:
-        raise ValueError("Engram dp_shared_memory requires rollout DP > 1")
+    pcp = vllm.get("context_parallel_size", 1)
+    shared = vllm.get("data_parallel_size", 1) > 1 or pcp > 1
+    options = {"cpu_offload": True, "dp_shared_memory": shared, **(vllm.get("engram_config") or {})}
+    if not shared and options["dp_shared_memory"]:
+        raise ValueError("Engram dp_shared_memory requires rollout DP > 1 or PCP > 1")
+    if pcp > 1 and options["cpu_offload"] and not options["dp_shared_memory"]:
+        raise ValueError("Engram CPU offload with PCP > 1 requires dp_shared_memory=true")
     return options
 
 
@@ -126,7 +129,7 @@ def _validate_attention(trainer: dict, rollout: dict, tp: int, rollout_tp: int) 
 
 def _validate_engram(trainer: dict, rollout: dict, vllm: Mapping[str, Any]) -> None:
     """Check Engram layer IDs and hash partitions."""
-    # Each n-gram order contributes one column per hash head. Shared DP peers use the same TP shard.
+    # Each n-gram order contributes one column per hash head. Shared DP/PCP peers use the same TP shard.
     layers = rollout.get("engram_layer_ids", trainer.get("engram_layer_ids"))
     heads = rollout.get("engram_n_heads", trainer.get("engram_n_heads"))
     if layers and any(not _is_integer(i) or not 0 <= i < trainer["num_hidden_layers"] for i in layers):

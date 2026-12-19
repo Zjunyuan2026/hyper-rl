@@ -930,8 +930,12 @@ class VLLMGenerationEngine:
         if int(self._config.get("context_parallel_size", 1)) > 1:
             command.extend(("--prefill-context-parallel-size", str(self._config["context_parallel_size"]),
                             "--decode-context-parallel-size", "1"))
-            # HP continues owning embedding/LM-head weights and their TP layouts.
+            # PCP peers reload identical TP shards through the same publication plan.
             additional_config["enable_pcp_embedding_lmhead_weight_sharding"] = False
+            if self._unified_execution is None:
+                if self._rollout_model.family != "deepseek_v41" or self._deployment != "colocated":
+                    raise ValueError("Native PCP requires colocated DeepSeek-V4.1 rollout")
+                additional_config["enable_pcp_o_proj_weight_sharding"] = False
         if self._deployment == "colocated":
             command.append("--enable-sleep-mode")
             additional_config["weight_nz_mode"] = 0
