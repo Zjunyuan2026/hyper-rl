@@ -191,11 +191,13 @@ class _TrainerBuilder:
         self.device = torch.device((torch.accelerator.current_accelerator() or torch.device("cpu")).type, local_rank)
         self.device_handle = torch.get_device_module()
         self.device_handle.set_device(local_rank)
-        dp_mesh = self.parallel_dims.dp_cp_mesh
         if self.parallel_dims.cp_size > 1:
+            # CP ranks share samples. Accessing dp_cp_mesh would create unused cross-node groups.
             names = self.mesh.mesh_dim_names
             axes = tuple(name for name in ("dp", "dp_replicate", "dp_shard") if name in names)
             dp_mesh = self.mesh[axes[0]] if len(axes) == 1 else self.mesh[axes].flatten("rl_dp")
+        else:
+            dp_mesh = self.parallel_dims.dp_cp_mesh
         dp_group = None
         if dp_mesh is not None and self.parallel_dims.dp_size > 1:
             dp_group = dp_mesh.get_group()
