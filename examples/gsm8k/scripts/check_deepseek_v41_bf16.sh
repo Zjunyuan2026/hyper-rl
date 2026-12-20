@@ -19,6 +19,8 @@ export HCCL_NPU_SOCKET_PORT_RANGE=${HCCL_NPU_SOCKET_PORT_RANGE:-$HCCL_IF_BASE_PO
 export HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 VLLM_HOST_IP=127.0.0.1
 export PYTHONUNBUFFERED=1 GLOO_SOCKET_IFNAME=lo
 export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENGINE_READY_TIMEOUT_S=7200
+# Avoid a second pinned host allocation when vLLM restores processed experts to CPU.
+export VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY=${VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY:-1}
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 15)}
 view="$logdir/model"
@@ -72,11 +74,12 @@ for path in root.iterdir():
 (view / "config.json").write_text(json.dumps(native, indent=2))
 PY
 
-# Offload only routed experts in alternate layers. Engram has its own shared host storage.
+# Keep 27 layers of routed experts on device to leave host headroom for weight post-processing.
+echo "EP16: offload 13/40 expert layers, disable_pin_memory=$VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY"
 python3 -m vllm.entrypoints.cli.main serve "$view" --host 127.0.0.1 --port "$port" --served-model-name ds41 \
     --language-model-only --dtype bfloat16 --data-parallel-size 2 --tensor-parallel-size 8 --enable-expert-parallel \
-    --tokenizer "$view" --api-server-count 1 \
-    --offload-backend prefetch --offload-group-size 2 --offload-num-in-group 1 --offload-prefetch-step 1 \
+    --tokenizer "$view" --api-server-count 1 --enable-ep-weight-filter \
+    --offload-backend prefetch --offload-group-size 3 --offload-num-in-group 1 --offload-prefetch-step 1 \
     --offload-params experts --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
     --additional-config '{"weight_nz_mode":0}' --safetensors-load-strategy lazy --enforce-eager --block-size 128 \
     --max-model-len 1024 --max-num-batched-tokens 1024 --max-num-seqs 2 --gpu-memory-utilization 0.9 \
@@ -85,8 +88,12 @@ pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
 url="http://127.0.0.1:$port"
 until curl --noproxy '*' -fs --max-time 3 "$url/health" >/dev/null; do
-    if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= 7200 )); then
-        echo "Server exited or did not become healthy within 7200s. See $logdir/server.log" >&2
+    if ! kill -0 "$pid" 2>/dev/null; then
+        echo "Server exited before becoming healthy. See $logdir/server.log" >&2
+        exit 1
+    fi
+    if (( SECONDS >= 7200 )); then
+        echo "Server did not become healthy within 7200s. See $logdir/server.log" >&2
         exit 1
     fi
     sleep 5
@@ -111,7 +118,7 @@ log = (root / "server.log").read_text(errors="replace")
 ranks = set(map(int, re.findall(r"EP Rank (\d+)/16\].*?number of experts: 24/384\b", log)))
 # vLLM's info_once defaults to local rank zero. Do not infer all ranks' ownership from this log.
 print("EP16 ranks reporting 24/384 experts:", sorted(ranks))
-if not ranks or "PrefetchOffloader] Initialized 20 modules" not in log:
+if not ranks or "PrefetchOffloader] Initialized 13 modules" not in log:
     sys.exit("Missing EP16 or expert prefetch evidence; inspect server.log")
 print("EP16 and expert prefetch initialization confirmed")
 print("V4.1 standalone inference PASS")
