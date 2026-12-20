@@ -2,6 +2,7 @@
 # One dedicated 16-NPU A3 host. Probe the Miles text checkpoint without starting a trainer.
 set -euo pipefail
 model=${VLLM_MODEL:?Set VLLM_MODEL to the converted BF16 checkpoint}
+unset VLLM_MODEL
 port=${PORT:-18541}
 command -v curl >/dev/null || { echo "curl is required for the completion probe"; exit 1; }
 mkdir -p "${LOG_DIR:-/tmp}"
@@ -20,7 +21,7 @@ export PYTHONUNBUFFERED=1 GLOO_SOCKET_IFNAME=lo
 export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENGINE_READY_TIMEOUT_S=7200
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 15)}
-python3 - "$model" "$port" <<'PY'
+python3 - "$model" "$port" "$logdir" <<'PY'
 import json
 import os
 import shutil
@@ -50,12 +51,21 @@ if shutil.disk_usage("/dev/shm").free < sum(cfg["engram_num_embeddings"]) * 288:
     sys.exit("Insufficient /dev/shm for the two shared Engram tables")
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", int(sys.argv[2])))
+
+# Miles flattens text_config. vLLM reads YaRN before max_position_embeddings is set on flat configs.
+if "rope_scaling" not in cfg or not cfg.get("max_position_embeddings"):
+    sys.exit("Missing Miles RoPE or context length settings")
+top = {"model_type", "architectures", "dtype", "transformers_version", "bos_token_id", "eos_token_id",
+       "pad_token_id", "image_token_id"}
+native = {key: value for key, value in cfg.items() if key in top}
+native["text_config"] = {key: value for key, value in cfg.items() if key not in top}
+(Path(sys.argv[3]) / "config.json").write_text(json.dumps(native, indent=2))
 PY
 
 # Offload only routed experts in alternate layers. Engram has its own shared host storage.
 python3 -m vllm.entrypoints.cli.main serve "$model" --host 127.0.0.1 --port "$port" --served-model-name ds41 \
     --language-model-only --dtype bfloat16 --data-parallel-size 2 --tensor-parallel-size 8 --enable-expert-parallel \
-    --api-server-count 1 \
+    --hf-config-path "$logdir" --api-server-count 1 \
     --offload-backend prefetch --offload-group-size 2 --offload-num-in-group 1 --offload-prefetch-step 1 \
     --offload-params experts --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
     --additional-config '{"weight_nz_mode":0}' --safetensors-load-strategy lazy --enforce-eager --block-size 128 \
