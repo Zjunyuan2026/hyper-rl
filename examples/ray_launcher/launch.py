@@ -34,11 +34,15 @@ _SETTINGS = (
 def run_node(script: str, args: list[str], settings: dict[str, str], rank: int, devices: int) -> None:
     """Run a native launcher and terminate its torchrun process group on cancellation."""
     visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
-    if len(set(visible)) != devices or not all(device.isdigit() for device in visible):
+    if (len(visible) != devices or not all(device.isdecimal() for device in visible)
+            or len(set(map(int, visible))) != devices):
         raise RuntimeError(f"Unexpected Ray NPU assignment on node {rank}: {visible}")
+    # Ray can return IDs in set order. torch_npu counts zero devices for non-ascending IDs.
+    ordered = sorted(visible, key=int)
     env = dict(os.environ, **settings, USE_RAY="0", NODE_RANK=str(rank))
+    env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(ordered)
     env.pop("RAY_ADDRESS", None)
-    print(f"Starting node {rank} on {ray.util.get_node_ip_address()} with devices {visible}", flush=True)
+    print(f"Starting node {rank} on {ray.util.get_node_ip_address()} with devices {visible} -> {ordered}", flush=True)
     process = subprocess.Popen(["bash", script, *args], env=env, start_new_session=True)
     try:
         if process.wait():
