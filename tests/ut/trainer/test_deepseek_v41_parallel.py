@@ -108,6 +108,17 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
                     self.vllm.update(tensor_parallel_size=rollout, data_parallel_size=8 // rollout)
                     validate_deepseek_v41_parallel(self.config, str(self.root))
 
+    def test_two_node_rollout(self):
+        """Training DP spans both nodes, each with an independent 16-device service."""
+        self.mesh.update(dp_shard=8, tp=2, cp=2, ep=2, edp_shard=16)
+        self.vllm.update(data_parallel_size=4, tensor_parallel_size=2, context_parallel_size=2)
+        env = {"LOCAL_WORLD_SIZE": "16", "LOCAL_RANK": "15", "WORLD_SIZE": "32"}
+        validate_deepseek_v41_parallel(self.config, str(self.root), environment=env)
+        with self.assertRaisesRegex(ValueError, "match the Trainer world"):
+            validate_deepseek_v41_parallel(self.config, str(self.root))
+        with self.assertRaisesRegex(ValueError, "complete TP x CP"):
+            validate_deepseek_v41_parallel(self.config, str(self.root), environment={"LOCAL_WORLD_SIZE": "2"})
+
     def test_fused_experts_and_heads(self):
         """Reject incompatible expert and attention splits."""
         self.mesh.update(tp=2, ep=1)

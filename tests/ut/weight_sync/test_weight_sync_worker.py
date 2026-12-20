@@ -185,6 +185,7 @@ def test_worker_receives_packed_hccl_weights_through_model_loader(
         SimpleNamespace(
             current_stream=lambda: SimpleNamespace(synchronize=lambda: None)
         ),
+        raising=False,
     )
     worker = _receive_worker()
     worker._rl_packed_weight_groups = {"packed": Group()}
@@ -248,6 +249,7 @@ def test_worker_receives_ipc_packed_weights_through_model_loader(
         SimpleNamespace(
             current_stream=lambda: SimpleNamespace(synchronize=lambda: events.append("sync"))
         ),
+        raising=False,
     )
     worker = _receive_worker()
     payload = {

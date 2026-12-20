@@ -19,6 +19,7 @@ import json
 import logging
 from pathlib import Path
 import random
+import socket
 from dataclasses import replace
 from typing import Any, Mapping, Optional
 import torch
@@ -100,12 +101,12 @@ def _resolve_eos_token_ids(model: Any, tokenizer: Any) -> tuple[int, ...]:
 def _validate_shared_vllm_metadata(
     metadata: list[Any], deployment: str, world_size: int, expected_devices: int,
 ) -> None:
-    """Require all trainer ranks to agree on one local vLLM endpoint and NPU set."""
+    """Require all ranks on one host to agree on the vLLM endpoint and NPU set."""
     for rank, rank_metadata in enumerate(metadata):
         rank_local_world_size, _, _, rank_devices = rank_metadata
         if int(rank_local_world_size) != world_size:
             raise ValueError(
-                "The shared vLLM rollout path is single-node only: "
+                "Inconsistent local vLLM group size: "
                 f"rank={rank}, world_size={world_size}, local_world_size={rank_local_world_size}"
             )
         device_ids = [device.strip() for device in rank_devices.split(",")]
@@ -244,14 +245,35 @@ class _TrainerBuilder:
             device_mapping,
         )
         metadata: list[Any] = [None] * world_size
-        dist.all_gather_object(metadata, local_metadata)
+        dist.all_gather_object(metadata, (socket.gethostname(), int(os.environ.get("LOCAL_RANK", "0")), local_metadata))
+        local_size = int(metadata[0][2][0])
+        if local_size != world_size:
+            if deployment != "colocated" or self.model_registration.family != "deepseek_v41":
+                raise ValueError("Multi-node rollout requires colocated DeepSeek-V4.1")
+            if local_size <= 0 or world_size % local_size:
+                raise ValueError("Expected equally sized torchrun nodes")
+            hosts = set()
+            for start in range(0, world_size, local_size):
+                host = metadata[start][0]
+                node = metadata[start:start + local_size]
+                if host in hosts or any((h, r) != (host, i) for i, (h, r, _) in enumerate(node)):
+                    raise ValueError("Expected consecutive torchrun ranks and one rollout server per host")
+                hosts.add(host)
+                _validate_shared_vllm_metadata([entry[2] for entry in node], deployment, local_size, local_size)
+            if int(os.environ["LOCAL_RANK"]) == 0:
+                logging.getLogger(__name__).info(
+                    "Colocated GRPO host=%s rank=%d local_size=%d world_size=%d dp=%d tp=%d cp=%d",
+                    socket.gethostname(), dist.get_rank(), local_size, world_size, self.parallel_dims.dp_size,
+                    self.parallel_dims.tp_size, self.parallel_dims.cp_size,
+                )
+            return
         expected_devices = (
             world_size
             if deployment == "colocated"
             else int(vllm_config["data_parallel_size"])
             * int(vllm_config["tensor_parallel_size"])
         )
-        _validate_shared_vllm_metadata(metadata, deployment, world_size, expected_devices)
+        _validate_shared_vllm_metadata([entry[2] for entry in metadata], deployment, world_size, expected_devices)
 
     def _build_runtime(self) -> None:
         """Build tokenizer, data, requirement-selected roles, optimizers, and tracking."""

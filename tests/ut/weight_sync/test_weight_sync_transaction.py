@@ -32,6 +32,7 @@ from hyper_rl.weight_sync.sync import (
     ActorRolloutWeightSync,
     PolicySnapshot,
     coordinator_call,
+    rollout_call,
     synchronized_call,
 )
 from hyper_rl.weight_sync.transfer import WeightPublisher, WeightSource
@@ -450,6 +451,31 @@ def test_coordinator_and_synchronized_failures_are_not_swallowed():
     for call in (coordinator_call, synchronized_call):
         with pytest.raises(ValueError, match="local operation failed"):
             call("test", fail)
+
+
+@pytest.mark.parametrize("rank", (2, 3))
+def test_node_rollout_commit(monkeypatch: pytest.MonkeyPatch, rank: int) -> None:
+    """Only the second host's owner sends RPCs. Everyone must agree before resume."""
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
+    version = Mock(return_value=5)
+    owners = [(None, 5), None, (None, 5), None]
+
+    def gather(output, response):
+        assert response == owners[rank]
+        output[:] = owners
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    assert rollout_call("commit", version) == 5
+    assert version.call_count == int(rank == 2)
+    owners[0] = (None, 4)
+    with pytest.raises(RuntimeError, match="disagrees"):
+        rollout_call("commit", version)
+    owners[2] = ("rejected", None)
+    version.side_effect = RuntimeError("rejected")
+    with pytest.raises(RuntimeError, match="node 1: rejected"):
+        rollout_call("commit", version)
 
 
 @pytest.mark.parametrize("rank", (0, 1))

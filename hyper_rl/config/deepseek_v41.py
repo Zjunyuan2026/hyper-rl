@@ -90,7 +90,12 @@ def _validate_mesh(train: Mapping[str, Any], vllm: Mapping[str, Any], environmen
     world = mesh["dp_shard"] * tp * cp
     if any(mesh.get(axis, 1) != 1 for axis in ("pp", "dp_replicate")):
         raise ValueError("DeepSeek-V4.1 packed GRPO requires PP=dp_replicate=1")
-    resolve_vllm_rollout_topology(vllm, {**environment, "LOCAL_WORLD_SIZE": str(world)})
+    local = int(environment.get("LOCAL_WORLD_SIZE", world))
+    if local <= 0 or world % local or local % (tp * cp):
+        raise ValueError(f"Each node must contain complete TP x CP groups: world={world}, local={local}")
+    if local < world and local % ep:
+        raise ValueError("EP must divide the number of devices on each node")
+    resolve_vllm_rollout_topology(vllm, {**environment, "LOCAL_WORLD_SIZE": str(local)})
     if ep == 1 and mesh.get("edp_shard", 1) != 1:
         raise ValueError("edp_shard > 1 requires ep > 1")
     if world % (ep * mesh.get("edp_shard", 1)):

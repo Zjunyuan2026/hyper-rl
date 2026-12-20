@@ -18,11 +18,13 @@ __all__ = [
     "ActorRolloutWeightSync",
     "PolicySnapshot",
     "coordinator_call",
+    "rollout_call",
     "synchronized_call",
     "synchronize_error",
 ]
 
 
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
@@ -102,6 +104,30 @@ def coordinator_call(operation: str, callback: Callable[[], Any]) -> Any:
     return shared[0]
 
 
+def rollout_call(operation: str, callback: Callable[[], Any]) -> Any:
+    """Call each local server once. All trainers must see the same result or failure."""
+    local = os.environ.get("LOCAL_WORLD_SIZE")
+    if not local or int(local) == dist.get_world_size():
+        return coordinator_call(operation, callback)
+    size = int(local)
+    rank = dist.get_rank()
+    response = None
+    if rank % size == 0:
+        try:
+            response = (None, callback())
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            response = (str(error), None)
+    responses = [None] * dist.get_world_size()
+    dist.all_gather_object(responses, response)
+    owners = responses[::size]
+    for node, (error, result) in enumerate(owners):
+        if error is not None:
+            raise RuntimeError(f"vLLM {operation} failed on node {node}: {error}")
+        if result != owners[0][1]:
+            raise RuntimeError(f"vLLM {operation} disagrees across nodes: {owners}")
+    return owners[0][1]
+
+
 class ActorRolloutWeightSync:
     """Move policy Actor weights into rollout and publish versions atomically."""
 
@@ -122,7 +148,7 @@ class ActorRolloutWeightSync:
         self._model_name = model_name
         self._deployment = deployment
         self._sleep_level = sleep_level
-        self._control_call = coordinator_call
+        self._control_call = rollout_call
         self._client_provider = client_provider
         self._weight_transfer = weight_transfer
         self._policy_version = 0
@@ -180,8 +206,8 @@ class ActorRolloutWeightSync:
         operation: str,
         callback: Callable[[], Any],
     ) -> Any:
-        """Run one mutating server operation exactly once on the coordinator."""
-        return coordinator_call(operation, callback)
+        """Run one mutating server operation on each server owner."""
+        return rollout_call(operation, callback)
 
     def prepare_for_training(self) -> None:
         """Sleep colocated rollout before policy Actor training starts."""

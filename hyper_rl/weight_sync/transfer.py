@@ -37,7 +37,7 @@ from hyper_rl.weight_sync.packed_weight import (
     build_packed_weight_buckets,
     materialize_packed_weight_bucket,
 )
-from hyper_rl.weight_sync.sync import PolicySnapshot, coordinator_call, synchronized_call
+from hyper_rl.weight_sync.sync import PolicySnapshot, rollout_call, synchronized_call
 from hyper_rl.weight_sync.vllm_client import (
     VLLMWeightSyncClientMixin,
     committed_policy_version,
@@ -143,8 +143,8 @@ class WeightPublisher:
                 "weight-sync layout preparation",
                 lambda: self.prepare(client, state, self.transport),
             )
-            coordinator_call("weight-sync pause", client.pause)
-            coordinator_call("weight-sync start", client.start_weight_update)
+            rollout_call("weight-sync pause", client.pause)
+            rollout_call("weight-sync start", client.start_weight_update)
 
             def execute_transfer() -> Optional[dict[str, Any]]:
                 """Execute the prepared publication strategy on every rank."""
@@ -154,8 +154,8 @@ class WeightPublisher:
                 "weight-sync data transfer",
                 execute_transfer,
             )
-            coordinator_call("weight-sync finish", client.finish_weight_update)
-            committed_version = coordinator_call(
+            rollout_call("weight-sync finish", client.finish_weight_update)
+            committed_version = rollout_call(
                 "weight-sync committed version",
                 lambda: committed_policy_version(client),
             )

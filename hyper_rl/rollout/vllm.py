@@ -1011,6 +1011,9 @@ class VLLMGenerationEngine:
             raise ValueError("Unified Level 3 conflicts with inherited VLLM_BATCH_INVARIANT=1")
         server_environment = os.environ.copy()
         configure_inference_cpu_threads(server_environment)
+        if int(os.environ.get("WORLD_SIZE", "1")) > int(os.environ.get("LOCAL_WORLD_SIZE", "1")):
+            # Only trainers span hosts. A vLLM instance and its workers share one loopback.
+            server_environment["GLOO_SOCKET_IFNAME"] = "lo"
         pcp_enabled = int(self._config.get("context_parallel_size", 1)) > 1
         if pcp_enabled or (self._config.get("enable_return_routed_experts") and uses_v2_router_capture()):
             server_environment["VLLM_USE_V2_MODEL_RUNNER"] = "1"
@@ -1295,6 +1298,10 @@ class VLLMGenerationEngine:
                 trainer_rank = 0
         if trainer_rank is None:
             raise RuntimeError("Trainer logical request rank was not configured")
+        if "LOCAL_WORLD_SIZE" in os.environ and self._deployment == "colocated":
+            # Only the request owners on this host share its vLLM admission budget.
+            trainer_world_size = int(os.environ["LOCAL_WORLD_SIZE"]) // self._trainer_tp_size
+            trainer_rank %= trainer_world_size
         engine_count = int(self._config.get("data_parallel_size", 1))
         global_capacity = engine_count * per_engine_capacity
         local_capacity, remainder = divmod(global_capacity, trainer_world_size)

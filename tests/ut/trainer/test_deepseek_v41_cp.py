@@ -40,12 +40,20 @@ from hyper_rl.workers.engine.model import _prepare_role_model, resolve_model
 from tests.support.repo_paths import repo_root
 
 
-@pytest.mark.parametrize("cp,pcp", [(2, 1), (4, 1), (1, 2), (2, 4)])
-def test_cp_recipe(tmp_path: Path, cp: int, pcp: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep eight devices while choosing training and inference context sizes independently."""
+@pytest.mark.parametrize("cp,pcp,nodes,tp", [(2, 1, 1, 1), (4, 1, 1, 1), (1, 2, 1, 1), (2, 4, 1, 1), (2, 2, 2, 2)])
+def test_cp_recipe(tmp_path: Path, cp: int, pcp: int, nodes: int, tp: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scale global training DP while the rollout endpoint and worker count remain local."""
     path = repo_root(__file__) / "examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
+    local = 8 * tp
+    visible = ",".join(map(str, range(local)))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local))
+    monkeypatch.setenv("WORLD_SIZE", str(nodes * local))
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible)
     config = load_config(str(path), [
-        f"--train.accelerator.dp_shard={8 // cp}", f"--train.accelerator.cp={cp}",
+        f"--train.accelerator.dp_shard={nodes * 8 // cp}", f"--train.accelerator.cp={cp}",
+        f"--train.accelerator.tp={tp}", f"--rollout.vllm.tensor_parallel_size={tp}",
+        f"--train.accelerator.ep={tp}", f"--train.accelerator.edp_shard={16 if nodes > 1 else 1}",
         f"--rollout.vllm.data_parallel_size={8 // pcp}", f"--rollout.vllm.context_parallel_size={pcp}",
     ])
     (tmp_path / "config.json").write_text(json.dumps({
@@ -65,11 +73,12 @@ def test_cp_recipe(tmp_path: Path, cp: int, pcp: int, monkeypatch: pytest.Monkey
     command = engine._server_command("127.0.0.1", 18501)
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
-    env = engine._server_environment("0,1,2,3,4,5,6,7")
+    env = engine._server_environment(visible)
+    assert "LOCAL_WORLD_SIZE" not in env and "WORLD_SIZE" not in env
     assert env["VLLM_USE_V2_MODEL_RUNNER"] == ("1" if pcp > 1 else "0")
     assert env["VLLM_MOE_SKIP_PADDING"] == ("0" if pcp > 1 else "1")
     assert command[command.index("--data-parallel-size") + 1] == str(8 // pcp)
-    assert command[command.index("--tensor-parallel-size") + 1] == "1"
+    assert command[command.index("--tensor-parallel-size") + 1] == str(tp)
     if pcp > 1:
         assert command[command.index("--prefill-context-parallel-size") + 1] == str(pcp)
         assert command[command.index("--decode-context-parallel-size") + 1] == "1"

@@ -354,7 +354,7 @@ def _validate_model_scope(config: Mapping[str, Any], model: ModelRegistration) -
         raise ValueError("Native training CP requires a DeepSeek-V4.1 checkpoint")
     tp = int(accelerator.get("tp", 1))
     if model.family == "deepseek_v41":
-        validate_deepseek_v41_parallel(config, model.weights_path)
+        validate_deepseek_v41_parallel(config, model.weights_path, environment=os.environ)
     elif tp not in (1, 2, 4):
         raise ValueError(f"invalid topology for {model.family}: tp={tp}, expected TP1/TP2/TP4")
     if model.family == "qwen3":
@@ -485,6 +485,8 @@ def _validate_vllm(
     deployment, rollout_dp, rollout_tp = _validate_vllm_basics(vllm)
     trainer_world_size = _trainer_world_size(accelerator)
     if deployment == "colocated":
+        if model_registration.family == "deepseek_v41":
+            trainer_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", trainer_world_size))
         _validate_colocated_vllm(vllm, accelerator, trainer_world_size, rollout_dp, rollout_tp)
     else:
         _validate_disjoint_vllm(vllm, trainer_world_size, rollout_dp)
