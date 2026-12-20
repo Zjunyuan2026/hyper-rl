@@ -21,7 +21,8 @@ export PYTHONUNBUFFERED=1 GLOO_SOCKET_IFNAME=lo
 export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENGINE_READY_TIMEOUT_S=7200
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 15)}
-python3 - "$model" "$port" "$logdir" <<'PY'
+view="$logdir/model"
+python3 - "$model" "$port" "$view" <<'PY'
 import json
 import os
 import shutil
@@ -31,7 +32,7 @@ from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
 
-root = Path(sys.argv[1])
+root = Path(sys.argv[1]).resolve()
 cfg = json.loads((root / "config.json").read_text())
 weights = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
 files = set(weights.values())
@@ -59,13 +60,22 @@ top = {"model_type", "architectures", "dtype", "transformers_version", "bos_toke
        "pad_token_id", "image_token_id"}
 native = {key: value for key, value in cfg.items() if key in top}
 native["text_config"] = {key: value for key, value in cfg.items() if key not in top}
-(Path(sys.argv[3]) / "config.json").write_text(json.dumps(native, indent=2))
+# vLLM also calls get_config(tokenizer_name), independently of --hf-config-path.
+view = Path(sys.argv[3])
+view.mkdir()
+for name in ("tokenizer.json", "tokenizer_config.json"):
+    if not (root / name).is_file():
+        sys.exit(f"Missing {root / name}")
+for path in root.iterdir():
+    if path.name != "config.json" and not path.name.startswith("."):
+        (view / path.name).symlink_to(path, target_is_directory=path.is_dir())
+(view / "config.json").write_text(json.dumps(native, indent=2))
 PY
 
 # Offload only routed experts in alternate layers. Engram has its own shared host storage.
-python3 -m vllm.entrypoints.cli.main serve "$model" --host 127.0.0.1 --port "$port" --served-model-name ds41 \
+python3 -m vllm.entrypoints.cli.main serve "$view" --host 127.0.0.1 --port "$port" --served-model-name ds41 \
     --language-model-only --dtype bfloat16 --data-parallel-size 2 --tensor-parallel-size 8 --enable-expert-parallel \
-    --hf-config-path "$logdir" --api-server-count 1 \
+    --tokenizer "$view" --api-server-count 1 \
     --offload-backend prefetch --offload-group-size 2 --offload-num-in-group 1 --offload-prefetch-step 1 \
     --offload-params experts --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
     --additional-config '{"weight_nz_mode":0}' --safetensors-load-strategy lazy --enforce-eager --block-size 128 \
