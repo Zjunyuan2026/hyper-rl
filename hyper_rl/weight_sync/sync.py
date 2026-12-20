@@ -24,6 +24,7 @@ __all__ = [
 ]
 
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
@@ -76,6 +77,8 @@ def synchronized_call(operation: str, callback: Callable[[], Any]) -> Any:
     try:
         result = callback()
     except Exception as error:  # pylint: disable=W0718
+        # A subsequent collective timeout can otherwise mask the original rank-local failure.
+        logging.getLogger(__name__).exception("Local failure during %s", operation)
         local_error = error
     synchronize_error(local_error, operation)
     return result

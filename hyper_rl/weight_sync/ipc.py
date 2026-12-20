@@ -15,6 +15,7 @@
 """Same-device IPC delivery shared by direct and streaming weight publication."""
 
 import base64
+import logging
 import os
 import pickle
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ import torch.distributed as dist
 from hyper_rl.weight_sync.packed_weight import PackedWeightAck
 from hyper_rl.weight_sync.sync import rollout_call, synchronized_call
 from hyper_rl.weight_sync.vllm_client import VLLMWeightSyncClientMixin, shared_endpoint
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -75,18 +78,16 @@ class IPCContext:
     physical_device_id: Any
     local_worker: PhysicalRolloutWorker
     workers: tuple[PhysicalRolloutWorker, ...]
-    group: Optional[Any] = None
+    node_leader: Optional[int] = None
 
 
-def _local_gather(value: Any, group: Optional[Any]) -> list[Any]:
-    """Keep device addresses and IPC handles within the owning host."""
-    if group is None:
-        output = [None] * dist.get_world_size()
-        dist.all_gather_object(output, value)
-    else:
-        output = [None] * dist.get_world_size(group)
-        dist.all_gather_object(output, value, group=group)
-    return output
+def _device_id() -> str:
+    """Propagate import and device discovery failures together across trainers."""
+    from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (  # pylint: disable=C0415
+        npu_generate_uuid,
+    )
+
+    return npu_generate_uuid()
 
 
 def tensor_ipc_rebuild_args(tensor: Any) -> tuple[Any, ...]:
@@ -135,22 +136,24 @@ class IPCWeightTransport:
             if endpoint != self._context.endpoint:
                 raise RuntimeError("IPC rollout endpoint changed after transport initialization")
             return self._context
-        from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (  # pylint: disable=C0415
-            npu_generate_uuid,
-        )
-
-        group = None
-        local_size = int(os.environ.get("LOCAL_WORLD_SIZE", dist.get_world_size()))
-        if local_size < dist.get_world_size():
-            group, _ = dist.new_subgroups(group_size=local_size, backend="gloo")
-        device_id = synchronized_call("IPC device discovery", npu_generate_uuid)
-        physical_ids = _local_gather(device_id, group)
+        # Trainer topology validation guarantees consecutive ranks on each host.
+        # Reuse the existing world for IDs instead of creating groups during publication.
+        world = dist.get_world_size()
+        local_size = int(os.environ.get("LOCAL_WORLD_SIZE", world))
+        leader = dist.get_rank() // local_size * local_size if local_size < world else None
+        device_id = synchronized_call("IPC device discovery", _device_id)
+        physical_ids = [None] * world
+        dist.all_gather_object(physical_ids, device_id)
+        if leader is not None:
+            physical_ids = physical_ids[leader:leader + local_size]
         workers = resolve_physical_worker_topology(
             self._device_order(physical_ids), data_parallel_size=self._data_parallel_size,
             tensor_parallel_size=self._tensor_parallel_size,
         )
         local_worker = next(worker for worker in workers if worker.physical_device_id == device_id)
-        self._context = IPCContext(endpoint, device_id, local_worker, workers, group)
+        self._context = IPCContext(endpoint, device_id, local_worker, workers, leader)
+        if leader is not None and dist.get_rank() == leader:
+            logger.info("IPC layout ready: leader=%d local_workers=%d", leader, len(workers))
         return self._context
 
     def _validate_results(
@@ -207,8 +210,22 @@ class IPCWeightTransport:
         local_handles = synchronized_call("IPC handle export", export)
 
         def collect() -> dict[Any, Any]:
+            # Only the local server owner consumes IPC handles. Never send them to a different host.
+            leader = context.node_leader
+            if leader is None:
+                gathered = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, local_handles)
+            elif dist.get_rank() != leader:
+                dist.send_object_list([local_handles], dst=leader, device=torch.device("cpu"))
+                return {}
+            else:
+                gathered = [local_handles]
+                for peer in range(leader + 1, leader + len(context.workers)):
+                    received = [None]
+                    dist.recv_object_list(received, src=peer, device=torch.device("cpu"))
+                    gathered.extend(received)
             handles = {}
-            for rank_handles in _local_gather(local_handles, context.group):
+            for rank_handles in gathered:
                 if not isinstance(rank_handles, Mapping) or handles.keys() & rank_handles.keys():
                     raise RuntimeError("IPC received duplicate or invalid producer handles")
                 handles.update(rank_handles)
@@ -219,7 +236,7 @@ class IPCWeightTransport:
             return handles
 
         # A failure on one host must stop every host before the first receive RPC.
-        if context.group is None:
+        if context.node_leader is None:
             return collect()
         return synchronized_call("IPC local handle collection", collect)
 

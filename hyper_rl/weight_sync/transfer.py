@@ -143,6 +143,8 @@ class WeightPublisher:
                 "weight-sync layout preparation",
                 lambda: self.prepare(client, state, self.transport),
             )
+            if dist.get_rank() == 0:
+                logger.info("Weight-sync layout agreed: version=%d", snapshot.version)
             rollout_call("weight-sync pause", client.pause)
             rollout_call("weight-sync start", client.start_weight_update)
 
@@ -276,6 +278,8 @@ class WeightPublisher:
                     f"bucket={bucket_index}, ack={ack}"
                 )
             max_bucket_bytes = max(max_bucket_bytes, bucket.total_bytes)
+            if bucket_index in (0, len(self._buckets) - 1) and dist.get_rank() == 0:
+                logger.info("Weight-sync ACK: version=%d bucket=%d/%d", version, bucket_index + 1, len(self._buckets))
             del send_bucket, packed
         synchronized_call(
             "full-gather post-release synchronization", torch.get_device_module().current_stream().synchronize,
