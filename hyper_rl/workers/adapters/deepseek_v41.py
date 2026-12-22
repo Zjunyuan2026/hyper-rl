@@ -63,6 +63,7 @@ def _indexer_loss_scope(indexers, rank, attention_mask):
         raise ValueError("DeepSeek-V4.1 Indexer requires one nonempty document")
 
     def align(module, args, output, *, coefficient):
+        del args  # The forward hook only needs the selected indices.
         # HP divides by local query count and injects KL independently of
         # Actor loss scaling. The sum over CP owners needs one document mean.
         indices = output.topk_indices

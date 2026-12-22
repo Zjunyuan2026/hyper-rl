@@ -99,6 +99,7 @@ class _TinyModel(torch.nn.Module):
         self.inputs = {}
 
     def forward(self, input_ids, **kwargs):
+        """Record the local token metadata and return deterministic logits."""
         self.inputs = kwargs
         return {"logits": self.weight[input_ids]}
 
