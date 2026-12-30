@@ -12,18 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CPU tests for whole-parameter packed full-gather buckets."""
+"""CPU tests for packed full-gather buckets and DS4.1 expert fragments."""
 # pylint: disable=missing-public-docstring
+
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 import hyper_rl.weight_sync.packed_weight as packed_module
+from hyper_rl.unified_execution.models.deepseek_v41.rollout import HyperParallelDeepseekV41ForCausalLM
+from hyper_rl.unified_execution.ops.moe.routing import ExpertLayout
+from hyper_rl.weight_sync.model_adapter import ModelWeightAdapter
 from hyper_rl.weight_sync.packed_weight import (
     build_packed_weight_buckets,
     materialize_packed_weight_bucket,
     unpack_packed_weights,
 )
+from hyper_rl.weight_sync.vllm_worker import _finish_custom_weight_update, _load_packed_weights
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
@@ -210,3 +217,151 @@ def test_plain_parameter_publication_preserves_storage_and_requires_grad(
     assert not packed.requires_grad
     restored.zero_()
     torch.testing.assert_close(parameter, torch.arange(6, dtype=torch.float32).reshape(2, 3).T)
+
+
+_GATE = "model.layers.0.mlp.experts.gate_up_proj"
+_DOWN = "model.layers.0.mlp.experts.down_proj"
+
+
+def test_ds41_192_expert_budget() -> None:
+    """Plan the 4L192E FP32 projections without allocating a full training weight."""
+    adapter = ModelWeightAdapter(SimpleNamespace(family="deepseek_v41", implementation="unified"))
+    state = {
+        _GATE: torch.empty(192, 4608, 5120, device="meta", dtype=torch.float32),
+        _DOWN: torch.empty(192, 5120, 2304, device="meta", dtype=torch.float32),
+    }
+    budget = 64 * 2**20
+    allowed = adapter.chunkable_experts(state)
+    buckets = build_packed_weight_buckets(state, budget, chunkable_experts=allowed)
+    assert max(bucket.total_bytes for bucket in buckets) <= budget
+    assert all(len(bucket.entries) == 1 for bucket in buckets)
+    for name, weight in state.items():
+        entries = [bucket.entries[0] for bucket in buckets if bucket.entries[0].name == name]
+        assert sum(entry.num_bytes for entry in entries) == weight.numel() * 4
+        assert entries[-1].expert_row_start + entries[-1].shape[1] == weight.size(1)
+    with pytest.raises(ValueError, match="too small"):
+        build_packed_weight_buckets(state, 1024, chunkable_experts=allowed)
+    native = ModelWeightAdapter(SimpleNamespace(family="deepseek_v41", implementation="native"))
+    assert not native.chunkable_experts(state)
+
+
+def test_ds41_dtensor_sliced_before_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both ranks gather only the current rows and retain the original HP layout."""
+    mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("dp",), _init_backend=False)
+    full = torch.arange(60, dtype=torch.float32).reshape(4, 5, 3)
+    local = full[:2].clone()
+    source = DTensor.from_local(local, mesh, [Shard(0)], shape=full.shape, stride=full.stride())
+    layout = source.layout
+    state = {_GATE: source}
+    buckets = build_packed_weight_buckets(state, 96, chunkable_experts=frozenset(state))
+    assert [bucket.total_bytes for bucket in buckets] == [96, 96, 48]
+
+    def gather(staged: DTensor) -> torch.Tensor:
+        assert staged.layout is not layout
+        assert staged.placements == source.placements
+        assert staged.to_local().is_contiguous()
+        assert torch.equal(staged.to_local(), expected[:2])
+        assert staged.shape == expected.shape
+        return expected.contiguous()
+
+    monkeypatch.setattr(DTensor, "full_tensor", gather)
+    for index, bucket in enumerate(buckets):
+        expected = full[:, index * 2:index * 2 + 2]
+        monkeypatch.setattr(packed_module.dist, "get_rank", lambda: 1)
+        assert materialize_packed_weight_bucket(state, bucket, device=torch.device("cpu")) is None
+        monkeypatch.setattr(packed_module.dist, "get_rank", lambda: 0)
+        packed = materialize_packed_weight_bucket(state, bucket, device=torch.device("cpu"))
+        restored = unpack_packed_weights(packed, bucket.worker_metadata())[0][1]
+        assert torch.equal(restored, expected)
+    assert source.layout is layout and source.shape == full.shape
+    assert torch.equal(source.to_local(), full[:2])
+    with pytest.raises(ValueError, match="shape changed"):
+        materialize_packed_weight_bucket({_GATE: torch.empty(4, 6, 3)}, buckets[0], device=torch.device("cpu"))
+
+
+def _expert_worker(rank: int) -> SimpleNamespace:
+    """Build a minimal loaded EP8 replica with one mutable projection."""
+    model = HyperParallelDeepseekV41ForCausalLM.__new__(HyperParallelDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.hp = torch.nn.Module()
+    model.hp.model = torch.nn.Module()
+    layer = torch.nn.Module()
+    model.hp.model.layers = torch.nn.ModuleList([layer])
+    layer.mlp = torch.nn.Module()
+    layer.mlp.experts = torch.nn.Module()
+    layer.mlp.experts.down_proj = torch.nn.Parameter(torch.zeros(2, 5, 3, dtype=torch.bfloat16))
+    model.ep = ExpertLayout(16, 2, 5, 3, 8, rank)
+    model._pending = None
+    model._closed = False
+    model._loaded = True
+    model.incremental = Mock()
+    model.verify_numerical_policy = Mock()
+    model._refresh = Mock()
+    config = SimpleNamespace(architectures=[type(model).__name__])
+    return SimpleNamespace(_check_weight_transfer_engine=Mock(), _rl_loaded_policy_version=0,
+                           model_runner=SimpleNamespace(get_model=lambda: model),
+                           model_config=SimpleNamespace(hf_config=config))
+
+
+def test_ds41_ep8_chunk_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each EP rank receives the same BF16 bits as whole-weight copy across two updates."""
+    monkeypatch.setattr(packed_module.dist, "get_rank", lambda: 0)
+    adapter = ModelWeightAdapter(SimpleNamespace(family="deepseek_v41", implementation="unified"))
+    source = torch.arange(240, dtype=torch.float32).reshape(16, 5, 3) / 7
+    state = {_DOWN: source}
+    buckets = build_packed_weight_buckets(state, 384, chunkable_experts=adapter.chunkable_experts(state))
+    workers = [_expert_worker(rank) for rank in range(8)]
+    for worker in workers:
+        model = worker.model_runner.get_model()
+        target = model.hp.get_parameter(_DOWN)
+        pointer = target.data_ptr()
+        for version in (1, 2):
+            state[_DOWN] = source * version
+            model.begin_weight_update()
+            worker._weight_update_active = True
+            for index, bucket in enumerate(buckets):
+                packed = materialize_packed_weight_bucket(state, bucket, device=torch.device("cpu"))
+                metadata = adapter.packed_metadata(bucket.worker_metadata())
+                _load_packed_weights(worker, packed, metadata)
+                worker._rl_pending_policy_version = version
+                if index == 0:
+                    with pytest.raises(RuntimeError, match="Incomplete"):
+                        _finish_custom_weight_update(worker)
+                    assert worker._rl_loaded_policy_version == version - 1
+                    assert worker._weight_update_active
+                    with pytest.raises(ValueError, match="Out-of-order"):
+                        _load_packed_weights(worker, packed, metadata)
+                    with pytest.raises(ValueError, match="Out-of-order"):
+                        _load_packed_weights(worker, packed, [dict(metadata[0], expert_row_start=3)])
+                    with pytest.raises(RuntimeError, match="Incomplete"):
+                        model.load_weights(state.items())
+                    assert model._refresh.call_count == version - 1
+                packed.zero_()
+            with pytest.raises(ValueError, match="Unexpected"):
+                _load_packed_weights(worker, packed, metadata)
+            _finish_custom_weight_update(worker)
+            assert worker._rl_loaded_policy_version == version
+            assert not worker._weight_update_active
+            assert model._refresh.call_count == version
+            assert model.hp.get_parameter(_DOWN).data_ptr() == pointer
+            expected = model.ep.shard(_DOWN, state[_DOWN]).bfloat16()
+            assert torch.equal(target.detach().view(torch.int16), expected.view(torch.int16))
+
+
+def test_ds41_invalid_fragments_do_not_advance_coverage() -> None:
+    """Malformed intervals and dtype changes must not advance the receiver."""
+    worker = _expert_worker(0)
+    model = worker.model_runner.get_model()
+    chunk = torch.ones(16, 2, 3)
+    with pytest.raises(ValueError, match="Unexpected"):
+        model.load_expert_chunk(_DOWN, chunk, 0)
+    model.begin_weight_update()
+    model.load_expert_chunk(_DOWN, chunk, 0)
+    for invalid in (chunk.bfloat16(), chunk[:8], chunk[:, :0], chunk[:, :, :1], chunk.repeat(1, 2, 1)):
+        with pytest.raises(ValueError):
+            model.load_expert_chunk(_DOWN, invalid, 2)
+    with pytest.raises(ValueError, match="Out-of-order"):
+        model.load_expert_chunk(_GATE, chunk, 2)
+    assert torch.count_nonzero(model.hp.get_parameter(_DOWN)[:, 2:]) == 0
+    model.load_expert_chunk(_DOWN, torch.ones(16, 3, 3), 2)
+    model.finish_weight_update()

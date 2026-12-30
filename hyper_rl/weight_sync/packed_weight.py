@@ -36,13 +36,15 @@ from hyper_rl.weight_sync.layout import local_tensor
 
 @dataclass(frozen=True)
 class PackedWeight:
-    """Describe one complete HF parameter inside a packed byte buffer."""
+    """Describe a complete parameter or a grouped expert row interval."""
 
     name: str
     dtype_name: str
     shape: tuple[int, ...]
     element_size: int
     buffer_offset: int = 0
+    expert_row_start: Optional[int] = None
+    expert_total_rows: Optional[int] = None
 
     @property
     def num_bytes(self) -> int:
@@ -55,18 +57,21 @@ class PackedWeight:
 
     def worker_metadata(self) -> dict[str, Any]:
         """Serialize the contract needed to reconstruct the parameter view."""
-        return {
+        metadata = {
             "name": self.name,
             "dtype_name": self.dtype_name,
             "shape": list(self.shape),
             "buffer_offset": self.buffer_offset,
             "num_bytes": self.num_bytes,
         }
+        if self.expert_row_start is not None:
+            metadata["expert_row_start"] = self.expert_row_start
+        return metadata
 
 
 @dataclass(frozen=True)
 class PackedWeightBucket:
-    """A batch of complete parameters bounded when each parameter fits."""
+    """A batch of complete parameters or one isolated expert fragment."""
 
     entries: tuple[PackedWeight, ...]
     total_bytes: int
@@ -94,8 +99,9 @@ def build_packed_weight_buckets(
     bucket_size_bytes: int,
     *,
     skip_names: frozenset[str] = frozenset(),
+    chunkable_experts: frozenset[str] = frozenset(),
 ) -> tuple[PackedWeightBucket, ...]:
-    """Group complete parameters without splitting a vLLM load unit."""
+    """Only split explicitly supported expert projections, before any all-gather."""
     if bucket_size_bytes <= 0:
         raise ValueError("Packed weight bucket_size_bytes must be positive")
     entries = []
@@ -124,6 +130,12 @@ def build_packed_weight_buckets(
     current = []
     current_bytes = 0
     for entry in entries:
+        if entry.name in chunkable_experts and entry.num_bytes > bucket_size_bytes:
+            if current:
+                buckets.append(PackedWeightBucket(tuple(current), current_bytes))
+                current, current_bytes = [], 0
+            buckets.extend(_expert_buckets(entry, state_dict[entry.name], bucket_size_bytes))
+            continue
         offset = _aligned_offset(current_bytes, entry.element_size)
         if current and offset + entry.num_bytes > bucket_size_bytes:
             buckets.append(PackedWeightBucket(tuple(current), current_bytes))
@@ -141,6 +153,40 @@ def build_packed_weight_buckets(
     return tuple(buckets)
 
 
+def _expert_buckets(entry: PackedWeight, value: Any, budget: int) -> list[PackedWeightBucket]:
+    """Keep axis zero intact so the original EP mesh still reconstructs expert order."""
+    if len(entry.shape) != 3 or tuple(local_tensor(value).shape[1:]) != entry.shape[1:]:
+        raise ValueError(f"Expected expert-only sharding for {entry.name}")
+    if any(not (p.is_replicate() or p.is_shard(0)) for p in getattr(value, "placements", ())):
+        raise ValueError(f"Unsupported expert placement for {entry.name}")
+    experts, rows, width = entry.shape
+    row_count = budget // (experts * width * entry.element_size)
+    if not row_count:
+        raise ValueError(f"Bucket too small for one grouped expert row of {entry.name}")
+    buckets = []
+    for start in range(0, rows, row_count):
+        shape = (experts, min(row_count, rows - start), width)
+        fragment = replace(entry, shape=shape, expert_row_start=start, expert_total_rows=rows)
+        buckets.append(PackedWeightBucket((fragment,), fragment.num_bytes))
+    return buckets
+
+
+def _stage_weight(value: Any, entry: PackedWeight, device: torch.device) -> Any:
+    """Stage only the requested rows, without changing the Actor's DTensor layout."""
+    if entry.expert_row_start is None:
+        return value.to(device=device, non_blocking=True)
+    if tuple(value.shape) != (entry.shape[0], entry.expert_total_rows, entry.shape[2]):
+        raise ValueError(f"Expert shape changed after planning for {entry.name}")
+    local = local_tensor(value).detach().narrow(1, entry.expert_row_start, entry.shape[1])
+    local = local.to(device=device, non_blocking=True).contiguous()
+    if not callable(getattr(value, "full_tensor", None)):
+        return local
+    _, rows, width = entry.shape
+    return type(value).from_local(
+        local, value.device_mesh, value.placements, shape=entry.shape, stride=(rows * width, width, 1),
+    )
+
+
 def materialize_packed_weight_bucket(
     state_dict: Mapping[str, Any],
     bucket: PackedWeightBucket,
@@ -152,7 +198,7 @@ def materialize_packed_weight_bucket(
 
     Args:
         state_dict: Original model parameters, whose storage is preserved.
-        bucket: Ordered complete parameters participating in this gather.
+        bucket: Ordered parameters or one expert fragment participating in this gather.
         device: Communication device on each participating Trainer rank.
         producer_rank: Rank that retains and packs the gathered tensors.
 
@@ -168,7 +214,7 @@ def materialize_packed_weight_bucket(
             raise ValueError(f"Packed weight source {entry.name!r} is missing")
         # Move the local shard first so CPU-offloaded DTensors gather through
         # the device backend without changing the model's sharded parameters.
-        staged = value.to(device=device, non_blocking=True)
+        staged = _stage_weight(value, entry, device)
         full_tensor = getattr(staged, "full_tensor", None)
         tensor = full_tensor() if callable(full_tensor) else staged
         tensor = tensor.detach()
@@ -207,7 +253,7 @@ def unpack_packed_weights(
     packed: Any,
     metadata: list[Mapping[str, Any]],
 ) -> list[tuple[str, Any]]:
-    """Reconstruct complete parameter views for model.load_weights()."""
+    """Reconstruct views of parameters or isolated grouped expert fragments."""
 
     weights = []
     for entry in metadata:

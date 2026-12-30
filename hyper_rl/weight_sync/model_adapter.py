@@ -138,10 +138,16 @@ class ModelWeightAdapter:
             self._source_config = SimpleNamespace(**json.loads(config_path.read_text(encoding="utf-8")))
         return _canonical_weight_rows(name, self._source_config)
 
+    def chunkable_experts(self, state: Mapping[str, Any]) -> frozenset[str]:
+        """Select grouped projections whose HP receiver accepts ordered row fragments."""
+        if self._model.family != "deepseek_v41" or self._model.implementation != "unified":
+            return frozenset()
+        return frozenset(name for name in state if _EXPERT_WEIGHT_PATTERN.fullmatch(name))
+
     def _expert_slices(self, name: str, shape: Any) -> list[dict[str, Any]]:
         """Validate the public GroupedExperts layout before exposing its slices."""
         if self._model.family == "deepseek_v41" and self._model.implementation == "unified":
-            # HP receives whole grouped projections and slices its own expert interval.
+            # Every HP fragment retains the global expert axis for local EP selection.
             return []
         if (self._model.family not in ("qwen3_moe", "deepseek_v41", "deepseek_v4")
                 or not _EXPERT_WEIGHT_PATTERN.fullmatch(name)):

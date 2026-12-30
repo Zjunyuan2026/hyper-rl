@@ -387,9 +387,21 @@ def _load_packed_weights(
     packed: Any,
     metadata: list[Mapping[str, Any]],
 ) -> None:
-    """Load one complete-parameter bucket through the model's vLLM API."""
+    """Route each isolated expert fragment to the model's in-place receiver."""
     weights = unpack_packed_weights(packed, metadata)
     model = worker.model_runner.get_model()
+    if any("expert_row_start" in entry for entry in metadata):
+        if (len(metadata) != 1 or len(weights) != 1
+                or not UNIFIED_MODEL_ARCHITECTURES.intersection(_worker_architectures(worker))
+                or not callable(getattr(model, "load_expert_chunk", None))):
+            raise ValueError("Expected one unified expert fragment")
+        name, tensor = weights[0]
+        if ("canonical_rows" in metadata[0] or "canonical_experts" in metadata[0]
+                or name != metadata[0]["name"] or metadata[0]["buffer_offset"] != 0
+                or metadata[0]["num_bytes"] != packed.numel()):
+            raise ValueError("Invalid expert fragment metadata")
+        model.load_expert_chunk(name, tensor, metadata[0]["expert_row_start"])
+        return
     if NATIVE_QWEN3_MOE_ARCHITECTURE in _worker_architectures(worker):
         _load_moe_checkpoint_weights(worker, model, weights)
         return

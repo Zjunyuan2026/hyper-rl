@@ -194,6 +194,7 @@ class HyperParallelDeepseekV41ForCausalLM(nn.Module):
         self.incremental = None
         self._prefix_cache = vllm_config.cache_config.enable_prefix_caching
         self._pending: set[str] | None = None
+        self._expert_progress: tuple[str, int, torch.dtype] | None = None
         self._loaded = False
         self._retain_engram = self._tables is None and getattr(model, "enable_sleep_mode", False)
         self._closed = False
@@ -267,14 +268,38 @@ class HyperParallelDeepseekV41ForCausalLM(nn.Module):
             raise RuntimeError("DS4.1 publication requires a loaded, idle incremental worker")
         self.verify_numerical_policy()
         self._pending = set()
+        self._expert_progress = None
 
     def finish_weight_update(self) -> None:
         """Refresh derived tensors only after every mutable HP tensor has arrived."""
-        if self._pending is None or self._pending != publication_state(self.hp.state_dict()).keys():
+        if (self._pending is None or self._expert_progress is not None
+                or self._pending != publication_state(self.hp.state_dict()).keys()):
             raise RuntimeError("Incomplete DS4.1 bucket publication")
         self._refresh()
         self.verify_numerical_policy()
         self._pending = None
+
+    @torch.no_grad()
+    def load_expert_chunk(self, name: str, value: torch.Tensor, start: int) -> None:
+        """Write consecutive grouped rows in place and acknowledge the name only at full coverage."""
+        if (self._closed or self._pending is None or name in self._pending
+                or not name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))):
+            raise ValueError(f"Unexpected DS4.1 expert fragment for {name}")
+        expected = self._expert_progress or (name, 0, value.dtype)
+        if type(start) is not int or (name, start, value.dtype) != expected:
+            raise ValueError(f"Out-of-order DS4.1 expert fragment for {name} at {start}")
+        target = self.hp.get_parameter(name)
+        if (target.ndim != 3 or value.ndim != 3 or not value.size(1)
+                or start + value.size(1) > target.size(1)):
+            raise ValueError(f"Invalid DS4.1 expert row range for {name}")
+        rows = target.narrow(1, start, value.size(1))
+        rows.copy_(self._local_weight(name, value, rows))
+        end = start + value.size(1)
+        if end == target.size(1):
+            self._pending.add(name)
+            self._expert_progress = None
+        else:
+            self._expert_progress = (name, end, value.dtype)
 
     def _local_weight(self, name: str, value: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Validate the local expert shard before copying any part of a bucket."""
@@ -311,6 +336,8 @@ class HyperParallelDeepseekV41ForCausalLM(nn.Module):
         if self._closed:
             raise RuntimeError("DS4.1 worker is closed")
         streaming = self._pending is not None
+        if streaming and self._expert_progress is not None:
+            raise RuntimeError("Incomplete DS4.1 expert projection before whole parameter")
         if self._loaded and self._prefix_cache and not (prefix_reset or streaming):
             raise RuntimeError("Use reload_incremental_weights to invalidate the vLLM prefix cache")
         expected = self.hp.state_dict()

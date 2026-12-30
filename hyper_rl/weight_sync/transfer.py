@@ -187,7 +187,7 @@ class WeightPublisher:
 
 
     def prepare(self, client: VLLMWeightSyncClientMixin, state: Mapping[str, Any], transport: WeightTransport) -> None:
-        """Build whole-parameter buckets and initialize one full-gather route."""
+        """Agree on parameter and fragment order before starting publication."""
         if self._buckets is None:
             skip_names = (
                 frozenset(("lm_head.weight",))
@@ -198,6 +198,7 @@ class WeightPublisher:
                 state,
                 self.source.bucket_size_bytes,
                 skip_names=skip_names,
+                chunkable_experts=self.source.adapter.chunkable_experts(state),
             )
             self._parameter_names = frozenset(
                 entry.name for bucket in self._buckets for entry in bucket.entries
@@ -208,7 +209,7 @@ class WeightPublisher:
                     "bytes=%s max_bucket_bytes=%s",
                     self.source.model.family,
                     len(self._buckets),
-                    sum(len(bucket.entries) for bucket in self._buckets),
+                    len(self._parameter_names),
                     sum(bucket.total_bytes for bucket in self._buckets),
                     max(bucket.total_bytes for bucket in self._buckets),
                 )
@@ -220,6 +221,7 @@ class WeightPublisher:
                 entry.shape,
                 entry.buffer_offset,
                 entry.num_bytes,
+                entry.expert_row_start,
             )
             for bucket in self._buckets
             for entry in bucket.entries
@@ -237,7 +239,7 @@ class WeightPublisher:
         self, client: VLLMWeightSyncClientMixin, state: Mapping[str, Any], transport: WeightTransport,
         version: int,
     ) -> Optional[dict[str, Any]]:
-        """Materialize and send one complete-parameter bucket at a time."""
+        """Materialize and send one bucket at a time."""
         if self._buckets is None or self._context is None:
             raise RuntimeError("Full gather strategy has no prepared buckets")
         max_bucket_bytes = 0
@@ -287,10 +289,9 @@ class WeightPublisher:
         )
         bucket_count = len(self._buckets)
         total_bytes = sum(bucket.total_bytes for bucket in self._buckets)
-        parameter_count = sum(len(bucket.entries) for bucket in self._buckets)
         return {
             "bucket_count": bucket_count,
-            "fragment_count": parameter_count,
+            "fragment_count": sum(len(bucket.entries) for bucket in self._buckets),
             "total_bytes": total_bytes,
             "max_gathered_bytes": max_bucket_bytes,
             "max_packed_bytes": max_bucket_bytes,
