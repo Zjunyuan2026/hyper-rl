@@ -15,6 +15,8 @@
 """CPU tests for packed full-gather buckets and DS4.1 expert fragments."""
 # pylint: disable=missing-public-docstring
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -24,7 +26,7 @@ import torch
 import hyper_rl.weight_sync.packed_weight as packed_module
 from hyper_rl.unified_execution.models.deepseek_v41.rollout import HyperParallelDeepseekV41ForCausalLM
 from hyper_rl.unified_execution.ops.moe.routing import ExpertLayout
-from hyper_rl.weight_sync.model_adapter import ModelWeightAdapter
+from hyper_rl.weight_sync.model_adapter import ModelWeightAdapter, expert_weight_slices
 from hyper_rl.weight_sync.packed_weight import (
     build_packed_weight_buckets,
     materialize_packed_weight_bucket,
@@ -243,6 +245,73 @@ def test_ds41_192_expert_budget() -> None:
         build_packed_weight_buckets(state, 1024, chunkable_experts=allowed)
     native = ModelWeightAdapter(SimpleNamespace(family="deepseek_v41", implementation="native"))
     assert not native.chunkable_experts(state)
+    assert not adapter.native_experts(state)
+    shards = {}
+    for name, weight in state.items():
+        local = weight[:24]
+        shards[name] = SimpleNamespace(shape=weight.shape, dtype=weight.dtype, placements=[Shard(0)],
+                                       to_local=lambda shard=local: shard)
+    groups = build_packed_weight_buckets(shards, budget, native_experts=native.native_experts(shards))
+    assert len(groups) == 48
+    assert max(group.total_bytes for group in groups) == 720 * 2**20
+    assert sum(group.total_bytes for group in groups) == sum(t.numel() * 4 for t in state.values())
+    for name in state:
+        ids = [i for group in groups for e in group.entries if e.name == name for i in e.native_expert_ids]
+        assert sorted(ids) == list(range(192))
+
+
+@pytest.mark.parametrize("name,rows,width", [(_GATE, 6, 5), (_DOWN, 5, 3)])
+def test_native_expert_gather_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                  name: str, rows: int, width: int) -> None:
+    """Reconstruct every canonical matrix with a short last block and a nonzero local shard."""
+    config = dict(n_routed_experts=24, hidden_size=5, moe_intermediate_size=3)
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    registration = SimpleNamespace(family="deepseek_v41", implementation="native",
+                                   model=SimpleNamespace(weights_path=tmp_path))
+    adapter = ModelWeightAdapter(registration)
+    mesh = DeviceMesh("cpu", list(range(8)), mesh_dim_names=("ep",), _init_backend=False)
+    full = torch.arange(24 * rows * width, dtype=torch.float32).reshape(24, rows, width)
+    local = full[15:18].clone()
+    source = DTensor.from_local(local, mesh, [Shard(0)], shape=full.shape, stride=full.stride())
+    state = {name: source}
+    budget = 2 * 8 * rows * width * 4
+    buckets = build_packed_weight_buckets(state, budget, native_experts=adapter.native_experts(state))
+    assert len(buckets) == 2
+    seen = {}
+
+    def gather(staged: DTensor) -> torch.Tensor:
+        assert staged.placements == source.placements
+        assert torch.equal(staged.to_local(), local[start:stop])
+        return torch.cat([part[start:stop] for part in full.chunk(8)])
+
+    monkeypatch.setattr(DTensor, "full_tensor", gather)
+    monkeypatch.setattr(packed_module.dist, "get_rank", lambda: 0)
+    for bucket, (start, stop) in zip(buckets, [(0, 2), (2, 3)], strict=True):
+        packed = materialize_packed_weight_bucket(state, bucket, device=torch.device("cpu"))
+        metadata = adapter.packed_metadata(bucket.worker_metadata())
+        for key, tensor in unpack_packed_weights(packed, metadata):
+            assert key not in seen and tensor.dtype == torch.float32
+            seen[key] = tensor.clone()
+        packed.zero_()
+    assert len(seen) == (48 if name == _GATE else 24)
+    for i, matrix in enumerate(full):
+        prefix = f"model.layers.0.mlp.experts.{i}."
+        if name == _GATE:
+            assert torch.equal(seen[prefix + "gate_proj.weight"], matrix[:3])
+            assert torch.equal(seen[prefix + "up_proj.weight"], matrix[3:])
+        else:
+            assert torch.equal(seen[prefix + "down_proj.weight"], matrix)
+    assert torch.equal(local, full[15:18])
+    with pytest.raises(ValueError, match="shape changed"):
+        materialize_packed_weight_bucket({name: full}, buckets[0], device=torch.device("cpu"))
+
+
+@pytest.mark.parametrize("ids", [(0, 0), (2, 1), (-1, 0), (0, 4)])
+def test_bad_native_expert_ids(ids: tuple[int, ...]) -> None:
+    """Reject overlapping, reordered and out-of-range native projection destinations."""
+    config = SimpleNamespace(num_experts=4, hidden_size=5, moe_intermediate_size=3)
+    with pytest.raises(ValueError, match="Invalid native expert IDs"):
+        expert_weight_slices(_GATE, (2, 6, 5), config, expert_ids=ids)
 
 
 def test_ds41_dtensor_sliced_before_gather(monkeypatch: pytest.MonkeyPatch) -> None:

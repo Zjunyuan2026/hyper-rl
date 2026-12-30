@@ -107,6 +107,7 @@ class ModelWeightAdapter:
         """Resolve the canonical parameter mapping for this model family."""
         self._model = model
         self._source_config = None
+        self._expert_config = None
         self._source_mlp_rows: dict[str, tuple[_WeightRows, ...]] = {}
 
     def bind_source(self, payload: Any) -> None:
@@ -144,15 +145,25 @@ class ModelWeightAdapter:
             return frozenset()
         return frozenset(name for name in state if _EXPERT_WEIGHT_PATTERN.fullmatch(name))
 
-    def _expert_slices(self, name: str, shape: Any) -> list[dict[str, Any]]:
+    def native_experts(self, state: Mapping[str, Any]) -> frozenset[str]:
+        """Select native DS4.1 projections that require whole per-expert tensors."""
+        if self._model.family != "deepseek_v41" or self._model.implementation != "native":
+            return frozenset()
+        return frozenset(name for name in state if _EXPERT_WEIGHT_PATTERN.fullmatch(name))
+
+    def _expert_slices(self, name: str, shape: Any, ids: tuple[int, ...] = ()) -> list[dict[str, Any]]:
         """Validate the public GroupedExperts layout before exposing its slices."""
+        if ids and (self._model.family != "deepseek_v41" or self._model.implementation != "native"
+                    or not _EXPERT_WEIGHT_PATTERN.fullmatch(name)):
+            raise ValueError(f"Unexpected native expert IDs for {name}")
         if self._model.family == "deepseek_v41" and self._model.implementation == "unified":
             # Every HP fragment retains the global expert axis for local EP selection.
             return []
         if (self._model.family not in ("qwen3_moe", "deepseek_v41", "deepseek_v4")
                 or not _EXPERT_WEIGHT_PATTERN.fullmatch(name)):
             return []
-        if self._model.family in ("deepseek_v41", "deepseek_v4") or not hasattr(self._source_config, "num_experts"):
+        is_deepseek = self._model.family in ("deepseek_v41", "deepseek_v4")
+        if self._expert_config is None and (is_deepseek or not hasattr(self._source_config, "num_experts")):
             # The Trainer's bound DeepseekV4Config counts experts as
             # n_routed_experts; expose the JSON shape expert_weight_slices reads.
             config_path = Path(self._model.model.weights_path) / "config.json"
@@ -164,14 +175,14 @@ class ModelWeightAdapter:
                     **text,
                     "num_experts": source.get("n_routed_experts", text.get("n_routed_experts", 0)),
                 }
-            self._source_config = SimpleNamespace(**source)
-        return expert_weight_slices(name, shape, self._source_config)
+            self._expert_config = SimpleNamespace(**source)
+        return expert_weight_slices(name, shape, self._expert_config or self._source_config, expert_ids=ids)
 
     def packed_metadata(self, metadata: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Attach model-owned row conversion to whole-parameter transfer units."""
         result = []
         for entry in metadata:
-            expert_slices = self._expert_slices(entry["name"], entry["shape"])
+            expert_slices = self._expert_slices(entry["name"], entry["shape"], entry.get("native_expert_ids", ()))
             if expert_slices:
                 entry = {**entry, "canonical_experts": expert_slices}
             rows = self._canonical_rows(entry["name"])
@@ -209,7 +220,8 @@ _EXPERT_WEIGHT_PATTERN = re.compile(
 )
 
 
-def expert_weight_slices(name: str, shape: Any, config: Any) -> list[dict[str, Any]]:
+def expert_weight_slices(name: str, shape: Any, config: Any, *,
+                         expert_ids: tuple[int, ...] = ()) -> list[dict[str, Any]]:
     """Describe individual expert projections in GroupedExperts physical axes."""
     match = _EXPERT_WEIGHT_PATTERN.fullmatch(name)
     if match is None:
@@ -218,16 +230,20 @@ def expert_weight_slices(name: str, shape: Any, config: Any) -> list[dict[str, A
     hidden = int(config.hidden_size)
     intermediate = int(config.moe_intermediate_size)
     is_gate_up = match["projection"] == "gate_up_proj"
-    expected = (experts, 2 * intermediate, hidden) if is_gate_up else (experts, hidden, intermediate)
+    ids = expert_ids or tuple(range(experts))
+    if (any(type(i) is not int or not 0 <= i < experts for i in ids)
+            or tuple(sorted(set(ids))) != ids):
+        raise ValueError(f"Invalid native expert IDs for {name}")
+    expected = (len(ids), 2 * intermediate, hidden) if is_gate_up else (len(ids), hidden, intermediate)
     if tuple(shape) != expected:
         raise ValueError(f"GroupedExperts {name!r} has shape {tuple(shape)}, expected {expected}")
     slices = []
-    for expert in range(experts):
+    for position, expert in enumerate(ids):
         projections = (("gate_proj", 0), ("up_proj", intermediate)) if is_gate_up else (("down_proj", 0),)
         for projection, offset in projections:
             slices.append({
                 "name": f"{match['prefix']}.{expert}.{projection}.weight",
-                "starts": [expert, offset, 0],
+                "starts": [position, offset, 0],
                 "shape": [1, intermediate if is_gate_up else hidden, expected[2]],
             })
     return slices

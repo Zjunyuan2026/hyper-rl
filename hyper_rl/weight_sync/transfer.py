@@ -199,6 +199,7 @@ class WeightPublisher:
                 self.source.bucket_size_bytes,
                 skip_names=skip_names,
                 chunkable_experts=self.source.adapter.chunkable_experts(state),
+                native_experts=self.source.adapter.native_experts(state),
             )
             self._parameter_names = frozenset(
                 entry.name for bucket in self._buckets for entry in bucket.entries
@@ -222,6 +223,8 @@ class WeightPublisher:
                 entry.buffer_offset,
                 entry.num_bytes,
                 entry.expert_row_start,
+                entry.native_expert_ids,
+                entry.native_partition,
             )
             for bucket in self._buckets
             for entry in bucket.entries

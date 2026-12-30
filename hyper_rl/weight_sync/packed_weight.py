@@ -45,6 +45,8 @@ class PackedWeight:
     buffer_offset: int = 0
     expert_row_start: Optional[int] = None
     expert_total_rows: Optional[int] = None
+    native_expert_ids: tuple[int, ...] = ()
+    native_partition: tuple[int, int] = (0, 0)
 
     @property
     def num_bytes(self) -> int:
@@ -66,6 +68,8 @@ class PackedWeight:
         }
         if self.expert_row_start is not None:
             metadata["expert_row_start"] = self.expert_row_start
+        if self.native_expert_ids:
+            metadata["native_expert_ids"] = self.native_expert_ids
         return metadata
 
 
@@ -100,6 +104,7 @@ def build_packed_weight_buckets(
     *,
     skip_names: frozenset[str] = frozenset(),
     chunkable_experts: frozenset[str] = frozenset(),
+    native_experts: frozenset[str] = frozenset(),
 ) -> tuple[PackedWeightBucket, ...]:
     """Only split explicitly supported expert projections, before any all-gather."""
     if bucket_size_bytes <= 0:
@@ -130,11 +135,12 @@ def build_packed_weight_buckets(
     current = []
     current_bytes = 0
     for entry in entries:
-        if entry.name in chunkable_experts and entry.num_bytes > bucket_size_bytes:
+        if (entry.name in chunkable_experts or entry.name in native_experts) and entry.num_bytes > bucket_size_bytes:
             if current:
                 buckets.append(PackedWeightBucket(tuple(current), current_bytes))
                 current, current_bytes = [], 0
-            buckets.extend(_expert_buckets(entry, state_dict[entry.name], bucket_size_bytes))
+            buckets.extend(_expert_buckets(entry, state_dict[entry.name], bucket_size_bytes,
+                                           native=entry.name in native_experts))
             continue
         offset = _aligned_offset(current_bytes, entry.element_size)
         if current and offset + entry.num_bytes > bucket_size_bytes:
@@ -153,13 +159,15 @@ def build_packed_weight_buckets(
     return tuple(buckets)
 
 
-def _expert_buckets(entry: PackedWeight, value: Any, budget: int) -> list[PackedWeightBucket]:
-    """Keep axis zero intact so the original EP mesh still reconstructs expert order."""
+def _expert_buckets(entry: PackedWeight, value: Any, budget: int, *, native: bool) -> list[PackedWeightBucket]:
+    """Use whole experts for native loaders and row fragments for unified replicas."""
     if len(entry.shape) != 3 or tuple(local_tensor(value).shape[1:]) != entry.shape[1:]:
         raise ValueError(f"Expected expert-only sharding for {entry.name}")
     if any(not (p.is_replicate() or p.is_shard(0)) for p in getattr(value, "placements", ())):
         raise ValueError(f"Unsupported expert placement for {entry.name}")
     experts, rows, width = entry.shape
+    if native:
+        return _native_expert_buckets(entry, value, budget)
     row_count = budget // (experts * width * entry.element_size)
     if not row_count:
         raise ValueError(f"Bucket too small for one grouped expert row of {entry.name}")
@@ -171,13 +179,44 @@ def _expert_buckets(entry: PackedWeight, value: Any, budget: int) -> list[Packed
     return buckets
 
 
+def _native_expert_buckets(entry: PackedWeight, value: Any, budget: int) -> list[PackedWeightBucket]:
+    """Gather the same local interval on each EP shard, retaining global expert IDs."""
+    experts, rows, width = entry.shape
+    local_count = local_tensor(value).shape[0]
+    shards = [p for p in getattr(value, "placements", ()) if p.is_shard()]
+    if (not local_count or experts % local_count or any(getattr(p, "uneven_shard", False) for p in shards)):
+        raise ValueError(f"Expected equal contiguous expert shards for {entry.name}")
+    parts = experts // local_count
+    if parts > 1 and not shards:
+        raise ValueError(f"Inconsistent native expert sharding for {entry.name}")
+    # A layerwise loader needs complete projections. One expert per EP rank is indivisible.
+    count = max(1, budget // (parts * rows * width * entry.element_size))
+    buckets = []
+    for start in range(0, local_count, count):
+        stop = min(start + count, local_count)
+        ids = tuple(base + i for base in range(0, experts, local_count) for i in range(start, stop))
+        fragment = replace(entry, shape=(len(ids), rows, width), native_expert_ids=ids,
+                           native_partition=(experts, local_count))
+        buckets.append(PackedWeightBucket((fragment,), fragment.num_bytes))
+    return buckets
+
+
 def _stage_weight(value: Any, entry: PackedWeight, device: torch.device) -> Any:
     """Stage only the requested rows, without changing the Actor's DTensor layout."""
-    if entry.expert_row_start is None:
+    if entry.native_expert_ids:
+        local = local_tensor(value).detach()
+        _, rows, width = entry.shape
+        experts, count = entry.native_partition
+        if tuple(local.shape) != (count, rows, width) or tuple(value.shape) != (experts, rows, width):
+            raise ValueError(f"Native expert shape changed after planning for {entry.name}")
+        size = len(entry.native_expert_ids) // (experts // count)
+        local = local.narrow(0, entry.native_expert_ids[0], size)
+    elif entry.expert_row_start is not None:
+        if tuple(value.shape) != (entry.shape[0], entry.expert_total_rows, entry.shape[2]):
+            raise ValueError(f"Expert shape changed after planning for {entry.name}")
+        local = local_tensor(value).detach().narrow(1, entry.expert_row_start, entry.shape[1])
+    else:
         return value.to(device=device, non_blocking=True)
-    if tuple(value.shape) != (entry.shape[0], entry.expert_total_rows, entry.shape[2]):
-        raise ValueError(f"Expert shape changed after planning for {entry.name}")
-    local = local_tensor(value).detach().narrow(1, entry.expert_row_start, entry.shape[1])
     local = local.to(device=device, non_blocking=True).contiguous()
     if not callable(getattr(value, "full_tensor", None)):
         return local
