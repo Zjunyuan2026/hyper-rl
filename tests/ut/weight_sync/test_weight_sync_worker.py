@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -360,6 +360,51 @@ def test_worker_close_rejects_unknown_or_live_groups() -> None:
     assert list(worker._rl_packed_weight_groups) == ["other"]
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+def test_native_engram_pointers_survive_discarded_weights(quantized: bool) -> None:
+    """Discarding the original pool must leave captured address vectors and host rows intact."""
+    model = torch.nn.Module()
+    model.embed = torch.nn.Module()
+    model.embed._scales_uva = None
+    buffers = []
+    names = ("_codes_uva", "_scales_uva") if quantized else ("_codes_uva",)
+    for index, name in enumerate(names):
+        original = torch.tensor([4096, 8192], dtype=torch.int64) + index
+        rows = torch.zeros(2, 4)
+        buffer = SimpleNamespace(ptrs=original, tensor=rows)
+        setattr(model.embed, name, buffer)
+        buffers.append((buffer, original, rows))
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]), enable_sleep_mode=True,
+        ),
+        model_runner=SimpleNamespace(get_model=lambda: model),
+    )
+
+    worker_module._retain_native_engram_pointers(worker)
+    for index, (buffer, original, rows) in enumerate(buffers):
+        original.zero_()
+        assert buffer.ptrs.tolist() == [4096 + index, 8192 + index]
+        assert buffer.tensor is rows
+    assert not model.state_dict()
+
+
+def test_native_engram_pointer_validation() -> None:
+    """Reject a broken host buffer and leave device-only embeddings alone."""
+    model = torch.nn.Module()
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]), enable_sleep_mode=True,
+        ),
+        model_runner=SimpleNamespace(get_model=lambda: model),
+    )
+    model._codes_uva = None
+    worker_module._retain_native_engram_pointers(worker)
+    model._codes_uva = SimpleNamespace(ptrs=torch.empty(0, dtype=torch.int64))
+    with pytest.raises(RuntimeError, match="Engram pointer table"):
+        worker_module._retain_native_engram_pointers(worker)
+
+
 @pytest.mark.parametrize("engine_owned_reload", [False, True])
 def test_worker_hook_installation_runs_custom_update_and_wake_lifecycles(
     monkeypatch: pytest.MonkeyPatch,
@@ -374,6 +419,11 @@ def test_worker_hook_installation_runs_custom_update_and_wake_lifecycles(
 
     class NPUWorker:
         """Record the original worker hooks before installing weight-update adapters."""
+        @staticmethod
+        def load_model(worker: Any, *, model: Any) -> Any:
+            worker.model_runner = SimpleNamespace(get_model=lambda: model)
+            return model
+
         @staticmethod
         def wake_up(worker: Any, tags: Any = None) -> None:
             original_calls.append(("worker_wake", worker, tags))
@@ -435,6 +485,22 @@ def test_worker_hook_installation_runs_custom_update_and_wake_lifecycles(
     monkeypatch.setattr(worker_module, "_patch_state", worker_module._PatchState())
 
     install_vllm_weight_sync_hooks(private_lifecycle=True)
+
+    model = torch.nn.Module()
+    pooled = torch.tensor([42])
+    model._codes_uva = SimpleNamespace(ptrs=pooled)
+    hf = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+    loading = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf, enable_sleep_mode=True))
+    assert NPUWorker.load_model(loading, model=model) is model
+    assert model._codes_uva.ptrs is pooled
+    hf.architectures = ["DeepseekV41ForCausalLM"]
+    loading.model_config.enable_sleep_mode = False
+    NPUWorker.load_model(loading, model=model)
+    assert model._codes_uva.ptrs is pooled
+    loading.model_config.enable_sleep_mode = True
+    NPUWorker.load_model(loading, model=model)
+    pooled.zero_()
+    assert model._codes_uva.ptrs.tolist() == [42]
 
     assert not hasattr(WorkerBase, "receive_direct_reshard")
     assert getattr(WorkerBase, "receive_packed_weights") is receive_packed_weights

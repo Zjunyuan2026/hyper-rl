@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 import asyncio
 import base64
 from contextlib import nullcontext
+from functools import wraps
 import gc
 from importlib.metadata import version as package_version
 import inspect
@@ -805,6 +806,30 @@ def _refresh_ascend_decode_graphs(worker: Any) -> None:
                                      get_policy_version(worker)["version"], sum(map(len, descriptors)))
 
 
+def _retain_native_engram_pointers(worker: Any) -> None:
+    """Keep native V4.1 host lookup addresses alive across Level 2 sleeps."""
+    if (NATIVE_DEEPSEEK_V41_ARCHITECTURE not in _worker_architectures(worker)
+            or not getattr(worker.model_config, "enable_sleep_mode", False)):
+        return
+    # Ascend 0.30 allocates these unregistered tensors in the disposable weights
+    # pool. Move only the address vectors after leaving it, before graph capture.
+    count = 0
+    for module in worker.model_runner.get_model().modules():
+        for name in ("_codes_uva", "_scales_uva"):
+            buffer = getattr(module, name, None)
+            if buffer is None:
+                continue
+            pointers = getattr(buffer, "ptrs", None)
+            if (not isinstance(pointers, torch.Tensor) or pointers.dtype != torch.int64
+                    or pointers.ndim != 1 or not pointers.numel()):
+                raise RuntimeError(f"Invalid native V4.1 Engram pointer table for {name}")
+            buffer.ptrs = pointers.clone()
+            count += 1
+    if count:
+        # As with sink verification, worker logging can filter application INFO messages.
+        print(f"[DeepSeek V4.1] retained Engram UVA pointer tables={count} pid={os.getpid()}", flush=True)
+
+
 def _patch_ascend_weight_update_lifecycle() -> None:
     """Bypass vLLM's layerwise wrapper for supported direct weight updates."""
     if _patch_state.ascend_lifecycle:
@@ -813,12 +838,20 @@ def _patch_ascend_weight_update_lifecycle() -> None:
         from vllm_ascend.worker.worker import NPUWorker  # pylint: disable=C0415
     except ImportError:
         return
+    original_load = NPUWorker.load_model
     original_start = NPUWorker.start_weight_update
     original_finish = NPUWorker.finish_weight_update
     original_wake = NPUWorker.wake_up
     # Ascend 0.30 moved layerwise reload into the transfer engine and removed
     # this argument. Direct RL receivers still own their model reload lifecycle.
     engine_owned_reload = "is_checkpoint_format" not in inspect.signature(original_start).parameters
+
+    @wraps(original_load)
+    def load_model(worker: Any, *args: Any, **kwargs: Any) -> Any:
+        """Retain native host lookup metadata once before the first warmup."""
+        result = original_load(worker, *args, **kwargs)
+        _retain_native_engram_pointers(worker)
+        return result
 
     def wake_up(worker: Any, tags: Optional[list[str]] = None) -> None:
         """Keep MoE kernel layout intact until the explicit checkpoint transaction."""
@@ -883,6 +916,7 @@ def _patch_ascend_weight_update_lifecycle() -> None:
         if pending_version is not None:
             worker._rl_loaded_policy_version = pending_version
         worker._rl_pending_policy_version = None
+    NPUWorker.load_model = load_model
     NPUWorker.wake_up = wake_up
     NPUWorker.start_weight_update = start_weight_update
     NPUWorker.finish_weight_update = finish_weight_update
