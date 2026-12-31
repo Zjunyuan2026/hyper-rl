@@ -72,5 +72,8 @@ validate_config(config, build_algorithm(config["algorithm"]))
 Path(recipe).write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 print("Native DS4.1 configuration validated", vllm)
 PY
+# Native DeepSeek V4.1 on Ascend A5 requires Model Runner V2 even with PCP=1.
+export VLLM_USE_V2_MODEL_RUNNER=1
+echo "Native A5 rollout VLLM_USE_V2_MODEL_RUNNER=$VLLM_USE_V2_MODEL_RUNNER"
 torchrun --standalone --nproc-per-node=8 scripts/train_rl.py "$run_dir/run.yaml"
 python -m examples.gsm8k.scripts.report_ds41_native "$run_dir/train.log" "$steps"
