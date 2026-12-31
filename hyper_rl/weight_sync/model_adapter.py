@@ -529,6 +529,16 @@ def _owned_experts(layer: Any, experts: int, ep_size: int, tp_size: int) -> list
     return owned
 
 
+def local_expert_ids(layer: Any, experts: int, ep_size: int) -> set[int]:
+    """Resolve global expert IDs for a TP1 native reload before vLLM replaces the layer's tensors."""
+    owned = _owned_experts(layer, experts, ep_size, tp_size=1)
+    count = len(owned)
+    if (not count or count * ep_size != experts
+            or layer.w13_weight.shape[0] != count or layer.w2_weight.shape[0] != count):
+        raise ValueError("Native expert map does not match the EP partition and fused expert storage")
+    return {global_id for global_id, _ in owned}
+
+
 def _native_expert_descriptions(name: str, parameter: Any, layer: Any, config: Any) -> list[dict[str, Any]]:
     """Map fixed-image Ascend expert runtime storage using the actual expert map."""
     experts = int(config.num_experts)

@@ -20,7 +20,7 @@ import sys
 from types import SimpleNamespace
 from typing import Any
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -98,6 +98,78 @@ class TestMoEWeightSync(unittest.TestCase):
                 vllm_worker._finalize_moe_checkpoint_reload(worker)
             with self.assertRaisesRegex(ValueError, "Duplicate"):
                 vllm_worker._load_moe_checkpoint_weights(worker, model, [(gate, source)])
+
+    def _ds41_model(self, mapping: torch.Tensor, ep_size: int) -> tuple[Any, Any, list]:
+        """Simulate a native worker whose deferred loader retains each accepted input."""
+        config = SimpleNamespace(architectures=["DeepseekV41ForCausalLM"],
+                                 text_config={"n_routed_experts": len(mapping)})
+        parallel = SimpleNamespace(enable_expert_parallel=True, data_parallel_size=ep_size, tensor_parallel_size=1)
+        worker = SimpleNamespace(device="cpu", model_config=SimpleNamespace(hf_config=config), parallel_config=parallel)
+        size = len(mapping) // ep_size
+        owner = torch.nn.Module()
+        owner.register_buffer("expert_map", mapping)
+        owner.w13_weight = torch.nn.Parameter(torch.zeros(size, 3, 8))
+        owner.w2_weight = torch.nn.Parameter(torch.zeros(size, 4, 3))
+        model = torch.nn.Module()
+        parent = model
+        for part in "language_model.model.layers.0.mlp.experts".split("."):
+            child = torch.nn.Module()
+            parent.add_module(part, child)
+            parent = child
+        parent.add_module("routed_experts", owner)
+        model.norm = torch.nn.Linear(3, 3, bias=False)
+        loaded = []
+        model.load_weights = lambda items: loaded.extend(items) or {items[0][0]}
+        return worker, model, loaded
+
+    def test_ds41_ep_reload_clones_only_owned_projections(self) -> None:
+        """Interleaved ownership must be resolved before the loader replaces the live map."""
+        mapping = torch.full((192,), -1, dtype=torch.int32)
+        mapping[3::8] = torch.arange(24, dtype=torch.int32)
+        worker, model, loaded = self._ds41_model(mapping, 8)
+        remote = Mock()
+        remote.clone.side_effect = AssertionError("Nonlocal projection cloned")
+        source = torch.ones(4, 3)
+        weights = [("norm.weight", source)]
+        for expert in range(192):
+            for projection in ("gate", "up", "down"):
+                name = f"model.layers.0.mlp.experts.{expert}.{projection}_proj.weight"
+                weights.append((name, source if expert % 8 == 3 else remote))
+        reload_module = SimpleNamespace(initialize_layerwise_reload=lambda _: mapping.fill_(-1))
+        with patch.dict(sys.modules, {"vllm.model_executor.model_loader.reload": reload_module}):
+            for start in range(0, len(weights), 8):
+                vllm_worker._load_deepseek_v41_checkpoint_weights(worker, model, weights[start:start + 8])
+            self.assertEqual(worker._rl_received_weights, {name for name, _ in weights})
+            self.assertEqual(len(loaded), 73)
+            self.assertEqual([name for name, _ in loaded], [name for name, value in weights if value is source])
+            remote.clone.assert_not_called()
+            source.zero_()
+            for _, retained in loaded:
+                torch.testing.assert_close(retained, torch.ones_like(source))
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                vllm_worker._load_deepseek_v41_checkpoint_weights(worker, model, [weights[1]])
+            vllm_worker._clear_pending_update(worker)
+            self.assertFalse(worker._rl_remote_weights)
+
+    def test_ds41_remote_coverage_and_owner_validation(self) -> None:
+        """Missing remote names still prevent publication and invalid EP storage fails closed."""
+        mapping = torch.tensor([-1, 0])
+        worker, model, _ = self._ds41_model(mapping, 2)
+        reload_module = SimpleNamespace(initialize_layerwise_reload=lambda _: None, finalize_layerwise_reload=Mock())
+        with patch.dict(sys.modules, {"vllm.model_executor.model_loader.reload": reload_module}):
+            expected, remote = vllm_worker._deepseek_v41_expected_checkpoint_names(worker, model)
+            self.assertEqual(len(remote), 3)
+            local = [(name, torch.ones(1)) for name in expected - remote]
+            vllm_worker._load_deepseek_v41_checkpoint_weights(worker, model, local)
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                vllm_worker._finalize_moe_checkpoint_reload(worker)
+            reload_module.finalize_layerwise_reload.assert_not_called()
+            vllm_worker._clear_pending_update(worker)
+            mapping.fill_(-1)
+            with self.assertRaisesRegex(ValueError, "partition"):
+                vllm_worker._load_deepseek_v41_checkpoint_weights(worker, model, local)
+            worker.parallel_config.enable_expert_parallel = False
+            self.assertEqual(vllm_worker._deepseek_v41_expected_checkpoint_names(worker, model), (expected, set()))
 
     def test_expert_ack_requires_every_physical_worker(self) -> None:
         """A successful first DP replica cannot hide missing expert workers."""

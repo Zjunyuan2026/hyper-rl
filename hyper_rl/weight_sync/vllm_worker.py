@@ -44,7 +44,7 @@ from hyper_rl.workers.engine.model import (
 )
 from hyper_rl.weight_sync.deepseek_v41_reload import verify_sink_reload
 from hyper_rl.weight_sync.hccl import close_weight_group
-from hyper_rl.weight_sync.model_adapter import rollout_tensor_descriptions
+from hyper_rl.weight_sync.model_adapter import local_expert_ids, rollout_tensor_descriptions
 from hyper_rl.weight_sync.packed_weight import unpack_packed_weights
 from hyper_rl.weight_sync.vllm_client import KEEP_SCHEDULER_PAUSED_TAG
 
@@ -459,8 +459,8 @@ def _load_qwen3_5_checkpoint_weights(worker: Any, model: Any, weights: list[tupl
         worker._rl_received_weights.add(name)
 
 
-def _deepseek_v41_expected_checkpoint_names(worker: Any, model: Any) -> set[str]:
-    """Derive the rollout-side checkpoint names this worker must receive.
+def _deepseek_v41_expected_checkpoint_names(worker: Any, model: Any) -> tuple[set[str], set[str]]:
+    """Derive global checkpoint coverage and the projections owned by other EP ranks.
 
     The Actor publishes canonical names; the model's own ``load_weights``
     normalizes them into fused ``w13_weight``/``w2_weight`` storage through
@@ -469,19 +469,19 @@ def _deepseek_v41_expected_checkpoint_names(worker: Any, model: Any) -> set[str]
     bound to the rollout checkpoint and never transferred by publication.
     """
     expected = set()
-    fused_expert_prefixes = set()
-    for name, _ in model.named_parameters():
+    fused_expert_prefixes = {}
+    for path, _ in model.named_parameters():
         # Text-only serving hosts the language model under a VL wrapper; the
         # checkpoint namespace drops that wrapper prefix.
-        if name.startswith("language_model."):
-            name = name.removeprefix("language_model.")
+        name = path.removeprefix("language_model.")
         # Skip the Engram embedding table: bound to the rollout checkpoint and
         # reloaded from its indexed shards. q/k/wkv remain trainable policy.
         if ".engram.embed" in name:
             continue
         if name.endswith((".w13_weight", ".w2_weight")):
             # Fused expert storage: canonical names arrive per-expert instead.
-            fused_expert_prefixes.add(name.rsplit(".experts.", 1)[0] + ".experts")
+            prefix = name.rsplit(".experts.", 1)[0] + ".experts"
+            fused_expert_prefixes[prefix] = path.rsplit(".", 1)[0]
             continue
         if ".gate_up_proj" in name:
             # Merged gate/up storage (shared experts); the stacked loader
@@ -508,12 +508,30 @@ def _deepseek_v41_expected_checkpoint_names(worker: Any, model: Any) -> set[str]
         raise RuntimeError("DeepSeek-V4.1 fused experts require n_routed_experts in the rollout config")
     if not fused_expert_prefixes and number_of_experts:
         raise RuntimeError("DeepSeek-V4.1 rollout has no fused expert storage")
-    for prefix in fused_expert_prefixes:
+    parallel = getattr(worker, "parallel_config", None)
+    replicas = int(getattr(parallel, "data_parallel_size", 1))
+    filter_experts = (
+        NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker)
+        and getattr(parallel, "enable_expert_parallel", False)
+        and not getattr(parallel, "enable_eplb", False)
+        and getattr(parallel, "tensor_parallel_size", 1) == 1
+        and replicas > 1 and number_of_experts % replicas == 0
+    )
+    remote = set()
+    for prefix, owner in fused_expert_prefixes.items():
+        local = local_expert_ids(model.get_submodule(owner), number_of_experts, replicas) if filter_experts else None
         for expert in range(number_of_experts):
-            expected.add(f"{prefix}.{expert}.gate_proj.weight")
-            expected.add(f"{prefix}.{expert}.up_proj.weight")
-            expected.add(f"{prefix}.{expert}.down_proj.weight")
-    return expected
+            for projection in ("gate", "up", "down"):
+                key = f"{prefix}.{expert}.{projection}_proj.weight"
+                expected.add(key)
+                if local is not None and expert not in local:
+                    remote.add(key)
+    if filter_experts:
+        logging.getLogger(__name__).info(
+            "Native DS4.1 EP reload: expected=%d remote projections=%d EP=%d",
+            len(expected), len(remote), replicas,
+        )
+    return expected, remote
 
 
 def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list[tuple[str, Any]]) -> None:
@@ -529,7 +547,7 @@ def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list
     from vllm.model_executor.model_loader.reload import initialize_layerwise_reload  # pylint: disable=C0415
 
     if not getattr(worker, "_rl_layerwise_reload", False):
-        worker._rl_expected_weights = _deepseek_v41_expected_checkpoint_names(worker, model)
+        worker._rl_expected_weights, worker._rl_remote_weights = _deepseek_v41_expected_checkpoint_names(worker, model)
         worker._rl_attention_sinks = {}
         worker._rl_received_weights = set()
         with torch.device(worker.device):
@@ -542,6 +560,10 @@ def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list
             raise ValueError(f"Unexpected DeepSeek-V4.1 checkpoint weight {name!r}")
         if name in received:
             raise ValueError(f"Duplicate DeepSeek-V4.1 checkpoint weight {name!r}")
+        # Validate the whole stream, but never queue nonlocal FP32 copies in vLLM's deferred reload.
+        if name in worker._rl_remote_weights:
+            received.add(name)
+            continue
         # Layerwise loaders may retain inputs until the other fused projections arrive.
         # Own their storage before acknowledging and releasing the IPC producer buffer.
         if name.endswith(".self_attn.attn_sink") and NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
@@ -667,6 +689,7 @@ def _clear_pending_update(worker: Any) -> None:
     worker._rl_layerwise_reload = False
     worker._rl_attention_sinks = {}
     worker._rl_expected_weights = set()
+    worker._rl_remote_weights = set()
     worker._rl_received_weights = set()
 
 
