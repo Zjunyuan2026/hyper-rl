@@ -23,7 +23,7 @@ from safetensors.torch import load_file, save_file
 import torch
 import yaml
 
-from examples.gsm8k.scripts.prepare_ds41_native import prepare
+from examples.gsm8k.scripts.prepare_ds41_native import configure_native_engram, prepare
 from examples.gsm8k.scripts.report_ds41_native import check_log
 from hyper_rl.algorithm.loss import build_algorithm
 from hyper_rl.config.validate import validate_config
@@ -105,7 +105,7 @@ def test_native_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "consistency" not in run and "engram_storage" not in run["model"]
     assert run["train"] == original["train"]
     assert run["rollout"]["vllm"]["model_implementation"] == "native"
-    assert run["rollout"]["vllm"]["engram_config"] == {"cpu_offload": False, "dp_shared_memory": False}
+    assert run["rollout"]["vllm"]["engram_config"] == {"cpu_offload": True, "dp_shared_memory": True}
     assert run["rollout"]["vllm"]["compilation_config"] == original["rollout"]["vllm"]["compilation_config"]
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: SimpleNamespace(type="npu"))
     run["data"]["train_path"] = str(tmp_path / "train.parquet")
@@ -114,6 +114,23 @@ def test_native_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     validate_config(run, build_algorithm(run["algorithm"]))
     with pytest.raises(FileExistsError):
         prepare(baseline, release, dest, write=True)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_reuse_native_engram(tmp_path: Path, shared: bool) -> None:
+    """Both legacy recipes must survive MRV2 enabling sharing without changing trainer offload."""
+    _, baseline, release = _source(tmp_path)
+    dest = tmp_path / "native"
+    prepare(baseline, release, dest, write=True)
+    run = yaml.safe_load((dest / "native.yaml").read_bytes())
+    vllm = run["rollout"]["vllm"]
+    vllm["engram_config"] = {"cpu_offload": False, "dp_shared_memory": shared}
+    configure_native_engram(run)
+    assert vllm["engram_config"] == {"cpu_offload": True, "dp_shared_memory": True}
+    assert run["train"] == yaml.safe_load(baseline.read_bytes())["train"]
+    run["train"]["fsdp_config"]["enable_offload"] = True
+    with pytest.raises(ValueError, match="Training CPU offload"):
+        configure_native_engram(run)
 
 
 def test_native_preflight_rejects_wrong_engram_layer(tmp_path: Path) -> None:

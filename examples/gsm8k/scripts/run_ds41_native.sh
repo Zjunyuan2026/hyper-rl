@@ -49,12 +49,18 @@ export HCCL_NPU_SOCKET_PORT_RANGE=62400-62550 VLLM_HOST_IP=127.0.0.1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn OMP_NUM_THREADS=4 MAX_JOBS=4
 test -s "$model/model.safetensors.index.json"
 cp "$model/native.yaml" "$run_dir/run.yaml"
+# A5 requires Model Runner V2 even with PCP=1. Set it before the preflight imports vLLM.
+export VLLM_USE_V2_MODEL_RUNNER=1
+echo "Native A5 rollout VLLM_USE_V2_MODEL_RUNNER=$VLLM_USE_V2_MODEL_RUNNER"
 python - "$model" "$run_dir/run.yaml" "$steps" <<'PY'
 import sys
+from dataclasses import replace
 from pathlib import Path
 import yaml
+from examples.gsm8k.scripts.prepare_ds41_native import configure_native_engram
 from hyper_rl.algorithm.loss import build_algorithm
 from hyper_rl.config.validate import validate_config
+from vllm.engine.arg_utils import AsyncEngineArgs
 
 model, recipe, steps = sys.argv[1:]
 config = yaml.safe_load(Path(recipe).read_text(encoding="utf-8"))
@@ -62,18 +68,27 @@ vllm = config["rollout"]["vllm"]
 if ("consistency" in config or vllm["model_implementation"] != "native"
         or Path(vllm["model_path"]).resolve() != Path(model).resolve()):
     raise ValueError("Unexpected native checkpoint or model implementation")
-# Older exports requested host shared memory for device tables. Repair only the per-run copy.
-if vllm.get("engram_config") == {"cpu_offload": False, "dp_shared_memory": True}:
-    vllm["engram_config"]["dp_shared_memory"] = False
-    print("Disabled Engram dp_shared_memory for the existing device checkpoint")
+configure_native_engram(config)
 config["train"]["max_steps"] = int(steps)
 config["train"]["checkpoint"]["output_dir"] = str(Path(recipe).parent / "ckpt")
 validate_config(config, build_algorithm(config["algorithm"]))
 Path(recipe).write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 print("Native DS4.1 configuration validated", vllm)
+
+# Resolve the image's platform overrides and revalidate Engram before starting eight trainers.
+options = {key: vllm[key] for key in (
+    "data_parallel_size", "tensor_parallel_size", "enable_expert_parallel", "engram_config",
+    "dtype", "max_model_len", "max_num_seqs", "max_num_batched_tokens", "block_size",
+    "enable_chunked_prefill", "enable_prefix_caching", "async_scheduling", "compilation_config",
+    "enforce_eager", "gpu_memory_utilization", "kv_cache_memory_bytes", "seed", "logprobs_mode",
+) if key in vllm}
+args = AsyncEngineArgs(model=model, tokenizer=model, language_model_only=True, enable_sleep_mode=True,
+                       additional_config={"weight_nz_mode": 0}, **options)
+resolved = args.create_engine_config()
+table = replace(resolved.engram_config)
+if not (resolved.use_v2_model_runner and table.cpu_offload and table.dp_shared_memory):
+    raise ValueError(f"Unexpected A5 native V2 Engram configuration: {table}")
+print("PASS Native V2 Engram preflight", table, "training CPU offload disabled")
 PY
-# Native DeepSeek V4.1 on Ascend A5 requires Model Runner V2 even with PCP=1.
-export VLLM_USE_V2_MODEL_RUNNER=1
-echo "Native A5 rollout VLLM_USE_V2_MODEL_RUNNER=$VLLM_USE_V2_MODEL_RUNNER"
 torchrun --standalone --nproc-per-node=8 scripts/train_rl.py "$run_dir/run.yaml"
 python -m examples.gsm8k.scripts.report_ds41_native "$run_dir/train.log" "$steps"

@@ -146,21 +146,30 @@ def copy_shard(source: Path, target: Path, original: bytes, header: dict, checks
     return target_hash.hexdigest()
 
 
+def configure_native_engram(config: dict) -> None:
+    """Match Ascend MRV2's shared host table requirement for the native DP8 rollout."""
+    train, rollout = config["train"], config["rollout"]["vllm"]
+    if any((train["fsdp_config"]["enable_offload"], train["reference_cpu_offload"], train["offload_during_rollout"])):
+        raise ValueError("Training CPU offload must stay disabled")
+    if rollout["model_implementation"] != "native" or rollout["data_parallel_size"] != 8:
+        raise ValueError("Expected native DP8 rollout")
+    # MRV2 sets dp_shared_memory during engine creation. API workers revalidate that same object.
+    rollout["engram_config"] = {"cpu_offload": True, "dp_shared_memory": True}
+
+
 def native_recipe(config: dict, dest: Path) -> dict:
     """Keep workload, graph, sampling and training options identical to the unified run."""
     config.pop("consistency")
     if config["model"].pop("engram_storage") != "device":
         raise ValueError("Expected the device Engram baseline")
     train, rollout = config["train"], config["rollout"]["vllm"]
-    if any((train["fsdp_config"]["enable_offload"], train["reference_cpu_offload"], train["offload_during_rollout"])):
-        raise ValueError("Training CPU offload must stay disabled")
     if (train["world_size"] != 8 or train["accelerator"]["ep_size"] != 8
             or rollout["data_parallel_size"] != 8 or not rollout["enable_expert_parallel"]
             or rollout["model_implementation"] != "unified" or rollout["enforce_eager"]
             or rollout["compilation_config"]["cudagraph_mode"] != "FULL_DECODE_ONLY"):
         raise ValueError("Expected the unified EP8 full-decode baseline")
-    rollout.update(model_path=str(dest), model_implementation="native",
-                   engram_config={"cpu_offload": False, "dp_shared_memory": False})
+    rollout.update(model_path=str(dest), model_implementation="native")
+    configure_native_engram(config)
     return config
 
 
