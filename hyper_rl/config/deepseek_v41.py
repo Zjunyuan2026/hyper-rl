@@ -108,7 +108,10 @@ def engram_config(vllm: Mapping[str, Any]) -> dict[str, Any]:
     """Use the same Engram shard layout for preflight and native vLLM."""
     pcp = vllm.get("context_parallel_size", 1)
     shared = vllm.get("data_parallel_size", 1) > 1 or pcp > 1
-    options = {"cpu_offload": True, "dp_shared_memory": shared, **(vllm.get("engram_config") or {})}
+    options = {"cpu_offload": True, **(vllm.get("engram_config") or {})}
+    options.setdefault("dp_shared_memory", shared and options["cpu_offload"])
+    if options["dp_shared_memory"] and not options["cpu_offload"]:
+        raise ValueError("Engram dp_shared_memory requires cpu_offload=True")
     if not shared and options["dp_shared_memory"]:
         raise ValueError("Engram dp_shared_memory requires rollout DP > 1 or PCP > 1")
     if pcp > 1 and options["cpu_offload"] and not options["dp_shared_memory"]:

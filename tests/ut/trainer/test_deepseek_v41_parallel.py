@@ -143,6 +143,14 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         self.assertTrue(engram_config(self.vllm)["dp_shared_memory"])
         validate_deepseek_v41_parallel(self.config, str(self.root))
 
+    def test_device_engram_disallows_host_shared_memory(self):
+        """Match native vLLM's EngramConfig before starting a distributed job."""
+        vllm = {"data_parallel_size": 8, "engram_config": {"cpu_offload": False}}
+        self.assertEqual(engram_config(vllm), {"cpu_offload": False, "dp_shared_memory": False})
+        vllm["engram_config"]["dp_shared_memory"] = True
+        with self.assertRaisesRegex(ValueError, "dp_shared_memory requires cpu_offload=True"):
+            engram_config(vllm)
+
     def test_native_launch_uses_checkpoint_dimensions(self):
         """Derive the native launch plan from a non-default checkpoint."""
         self.model.update(num_hidden_layers=6, n_routed_experts=6, hc_mult=2, vocab_size=128)

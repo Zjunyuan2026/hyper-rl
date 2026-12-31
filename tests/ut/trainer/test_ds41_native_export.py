@@ -105,6 +105,7 @@ def test_native_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "consistency" not in run and "engram_storage" not in run["model"]
     assert run["train"] == original["train"]
     assert run["rollout"]["vllm"]["model_implementation"] == "native"
+    assert run["rollout"]["vllm"]["engram_config"] == {"cpu_offload": False, "dp_shared_memory": False}
     assert run["rollout"]["vllm"]["compilation_config"] == original["rollout"]["vllm"]["compilation_config"]
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: SimpleNamespace(type="npu"))
     run["data"]["train_path"] = str(tmp_path / "train.parquet")

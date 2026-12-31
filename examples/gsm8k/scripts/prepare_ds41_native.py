@@ -160,7 +160,7 @@ def native_recipe(config: dict, dest: Path) -> dict:
             or rollout["compilation_config"]["cudagraph_mode"] != "FULL_DECODE_ONLY"):
         raise ValueError("Expected the unified EP8 full-decode baseline")
     rollout.update(model_path=str(dest), model_implementation="native",
-                   engram_config={"cpu_offload": False, "dp_shared_memory": True})
+                   engram_config={"cpu_offload": False, "dp_shared_memory": False})
     return config
 
 

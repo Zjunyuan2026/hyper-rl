@@ -62,6 +62,10 @@ vllm = config["rollout"]["vllm"]
 if ("consistency" in config or vllm["model_implementation"] != "native"
         or Path(vllm["model_path"]).resolve() != Path(model).resolve()):
     raise ValueError("Unexpected native checkpoint or model implementation")
+# Older exports requested host shared memory for device tables. Repair only the per-run copy.
+if vllm.get("engram_config") == {"cpu_offload": False, "dp_shared_memory": True}:
+    vllm["engram_config"]["dp_shared_memory"] = False
+    print("Disabled Engram dp_shared_memory for the existing device checkpoint")
 config["train"]["max_steps"] = int(steps)
 config["train"]["checkpoint"]["output_dir"] = str(Path(recipe).parent / "ckpt")
 validate_config(config, build_algorithm(config["algorithm"]))
