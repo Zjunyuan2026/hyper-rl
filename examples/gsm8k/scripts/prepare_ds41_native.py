@@ -94,7 +94,8 @@ def native_header(tensors: dict, registration: Any, adapter: ModelWeightAdapter)
     """Reinterpret contiguous [expert, output, input] slices as complete native projections."""
     result = {}
     for key, info in tensors.items():
-        name = key if is_engram_table(key) else registration.actor_weight_name(key)
+        # Ascend binds the frozen table directly by its unprefixed checkpoint key.
+        name = key.removeprefix("model.") if is_engram_table(key) else registration.actor_weight_name(key)
         if not name or name in result or info["dtype"] not in ("BF16", "F32"):
             raise ValueError(f"Unexpected native mapping for {key}")
         entry, = adapter.packed_metadata([{"name": name, "shape": info["shape"]}])
@@ -190,8 +191,11 @@ def prepare(baseline: Path, release: Path, dest: Path, *, write: bool) -> None:
         total += size
         files.update(dict.fromkeys(header, shard))
         plans[shard] = original, header
-    if len(index) != 106 or len(files) != 2402 or sum(is_engram_table(name) for name in files) != 1:
-        raise ValueError("Expected 106 HP tensors, 2402 native tensors and one frozen Engram table")
+    expected_tables = {f"layers.{layer}.engram.embed.weight" for layer in native["text_config"]["engram_layer_ids"]}
+    if {name for name in files if is_engram_table(name)} != expected_tables:
+        raise ValueError("Frozen Engram checkpoint keys do not match the native layer IDs")
+    if len(index) != 106 or len(files) != 2402:
+        raise ValueError("Expected 106 HP tensors and 2402 native tensors")
     print(f"Native plan: {len(files)} tensors, {total / 2**30:.3f} GiB, {len(plans)} files", flush=True)
     if not write:
         return

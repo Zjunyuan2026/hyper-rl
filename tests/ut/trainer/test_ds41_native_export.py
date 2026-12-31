@@ -33,7 +33,7 @@ def _json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def _source(root: Path) -> tuple[dict, Path, Path]:
+def _source(root: Path, *, table_layer: int = 1) -> tuple[dict, Path, Path]:
     """Use four real grouped layer layouts with 192 experts but small matrix dimensions."""
     actor = root / "actor"
     actor.mkdir()
@@ -54,7 +54,7 @@ def _source(root: Path) -> tuple[dict, Path, Path]:
     text.update(num_hidden_layers=40, n_routed_experts=384, quantization_config={"type": "test"})
     _json(release, dict(text_config=text, quantization_config={"type": "test"}))
     state = {f"model.norm_{i}.weight": torch.randn(2) for i in range(96)}
-    state["model.layers.1.engram.embed.weight"] = torch.randn(16, 2).bfloat16()
+    state[f"model.layers.{table_layer}.engram.embed.weight"] = torch.randn(16, 2).bfloat16()
     state["model.layers.2.self_attn.q_a_proj.weight"] = torch.randn(2, 3).bfloat16()
     for index in range(4):
         prefix = f"model.layers.{index}.mlp.experts."
@@ -90,8 +90,11 @@ def test_native_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             for kind, expected in (("gate", gate), ("up", up), ("down", state[prefix + "down_proj"][expert])):
                 tensor = actual[f"{prefix}{expert}.{kind}_proj.weight"]
                 assert tensor.dtype == torch.bfloat16 and torch.equal(tensor, expected)
-    table = "model.layers.1.engram.embed.weight"
-    assert torch.equal(actual[table], state[table])
+    table = "layers.1.engram.embed.weight"
+    index = json.loads((dest / "model.safetensors.index.json").read_bytes())["weight_map"]
+    assert index[table] == "model.safetensors" and index.keys() == actual.keys()
+    assert "model." + table not in index
+    assert actual[table].dtype == torch.bfloat16 and torch.equal(actual[table], state["model." + table])
     query = "model.layers.2.self_attn.q_a_proj.weight"
     assert torch.equal(actual["model.layers.2.self_attn.wq_a.weight"], state[query])
     cfg = json.loads((dest / "config.json").read_bytes())
@@ -110,6 +113,14 @@ def test_native_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     validate_config(run, build_algorithm(run["algorithm"]))
     with pytest.raises(FileExistsError):
         prepare(baseline, release, dest, write=True)
+
+
+def test_native_preflight_rejects_wrong_engram_layer(tmp_path: Path) -> None:
+    """A correct tensor count alone cannot guarantee that native can bind its table."""
+    _, baseline, release = _source(tmp_path, table_layer=2)
+    with pytest.raises(ValueError, match="Frozen Engram checkpoint keys"):
+        prepare(baseline, release, tmp_path / "native", write=False)
+    assert not (tmp_path / "native").exists()
 
 
 def test_bad_source_never_publishes_native_index(tmp_path: Path) -> None:
